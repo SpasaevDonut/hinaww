@@ -2,8 +2,10 @@
 #include "hook/addresses.h"
 #include "hook/cs2_sdk.h"
 #include "hook/linux_hooks.h"
+#include "common/config.h"
 #include "common/string_tools.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -42,8 +44,217 @@ enum class DescKind {
     Smoke,
 };
 
+enum class SemanticGroup {
+    ViewModel = 0,
+    Particles,
+    FirstPersonLegs,
+    Shells,
+    Weapons,
+    Players,
+    World,
+    Sky,
+    Smoke,
+};
+
+struct SceneLayerCtx {
+    const char* view_name = nullptr;
+    const char* view_pass = nullptr;
+    uint32_t flags = 0;
+};
+
 using DrawArrayFn = void (*)(void* pDesc, void* pRenderContext, uint8_t* pData, int nCount,
                              void* pSceneView, uint8_t* pSceneLayer, void* pUnk);
+
+inline bool str_contains(const char* hay, const char* needle) {
+    return hay && needle && std::strstr(hay, needle) != nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// 1-to-1 port of AfxHookSource2/SceneSystem.cpp layer & semantic helpers
+// ---------------------------------------------------------------------------
+bool ctx_is_view_model(const SceneLayerCtx& ctx) {
+    return str_contains(ctx.view_pass, "ViewModel");
+}
+
+bool ctx_is_first_person_legs(const SceneLayerCtx& ctx) {
+    return str_contains(ctx.view_pass, "FirstpersonLegs");
+}
+
+bool ctx_is_sky(const SceneLayerCtx& ctx) {
+    return str_contains(ctx.view_name, "Csgo3DSkyboxView") ||
+           str_contains(ctx.view_pass, "3DSkybox") ||
+           str_contains(ctx.view_pass, "Skybox") ||
+           str_contains(ctx.view_pass, "Sky");
+}
+
+bool ctx_is_visibility(const SceneLayerCtx& ctx) {
+    return str_contains(ctx.view_pass, "Visibility") ||
+           str_contains(ctx.view_pass, "Occlusion");
+}
+
+bool ctx_is_players(const SceneLayerCtx& ctx) {
+    return str_contains(ctx.view_pass, "Characters") ||
+           str_contains(ctx.view_pass, "Player");
+}
+
+bool ctx_is_shadow_pass(const SceneLayerCtx& ctx) {
+    return str_contains(ctx.view_name, "CSM") ||
+           str_contains(ctx.view_name, "DrawShadowMapsForLight") ||
+           str_contains(ctx.view_pass, "DrawShadowMapsForLight");
+}
+
+bool ctx_is_decals(const SceneLayerCtx& ctx) {
+    return str_contains(ctx.view_pass, "Decals");
+}
+
+bool ctx_is_stencil(const SceneLayerCtx& ctx) {
+    return str_contains(ctx.view_pass, "Stencil");
+}
+
+bool ctx_is_cables(const SceneLayerCtx& ctx) {
+    return str_contains(ctx.view_pass, "Cables");
+}
+
+bool ctx_is_depth_pass(const SceneLayerCtx& ctx) {
+    if (str_contains(ctx.view_name, "CSM")) return true;
+    if (str_contains(ctx.view_pass, "DrawDepthOpaque")) return true;
+    if (str_contains(ctx.view_pass, "Depth Prepass")) return true;
+    if (str_contains(ctx.view_pass, "Depth prepass")) return true;
+    return false;
+}
+
+bool ctx_is_depth_only_excluded(const SceneLayerCtx& ctx) {
+    return ctx_is_decals(ctx) ||
+           ctx_is_cables(ctx) ||
+           ctx_is_stencil(ctx) ||
+           str_contains(ctx.view_pass, "Translucent") ||
+           str_contains(ctx.view_pass, "Overlay");
+}
+
+bool ctx_is_overlay_pass(const SceneLayerCtx& ctx) {
+    if (!ctx.view_pass) return false;
+    return std::strcmp(ctx.view_pass, "OverlaySmoke") == 0 ||
+           str_contains(ctx.view_pass, "FlashbangOverlay") ||
+           str_contains(ctx.view_pass, "Fade To Black") ||
+           str_contains(ctx.view_pass, "Static World Overlays");
+}
+
+bool mat_is_shell(const char* mat) {
+    return str_contains(mat, "materials/models/weapons/shared/shells/") ||
+           str_contains(mat, "weapons/models/shared/shells/");
+}
+
+bool mat_is_weapon(const char* mat, const SceneLayerCtx& ctx) {
+    if (!mat) return false;
+    if (str_contains(mat, "weapons/keychains/") ||
+        str_contains(mat, "weapons/models/") ||
+        str_contains(mat, "models/weapons/")) {
+        return !ctx_is_players(ctx);
+    }
+    // Dropped skinned weapons appear outside player/viewmodel layers with compmat_*
+    if (!ctx_is_players(ctx) && str_contains(mat, "compmat_")) {
+        return true;
+    }
+    return false;
+}
+
+bool mat_is_player(DescKind kind, const char* mat) {
+    if (!mat) return false;
+    return str_contains(mat, "characters/models/") ||
+           str_contains(mat, "agents/models/") ||
+           str_contains(mat, "models/player/") ||
+           (kind == DescKind::Animatable && str_contains(mat, "compmat_"));
+}
+
+SemanticGroup classify_scene_object(DescKind kind, const SceneLayerCtx& ctx, const char* mat) {
+    // Exact precedence from AfxHookSource2/SceneSystem.cpp:714-726
+    if (kind == DescKind::Particle && !ctx_is_cables(ctx)) return SemanticGroup::Particles;
+    if (ctx_is_view_model(ctx)) return SemanticGroup::ViewModel;
+    if (ctx_is_first_person_legs(ctx)) return SemanticGroup::FirstPersonLegs;
+    if (mat_is_shell(mat)) return SemanticGroup::Shells;
+    if (mat_is_weapon(mat, ctx)) return SemanticGroup::Weapons;
+    if (mat_is_player(kind, mat)) return SemanticGroup::Players;
+    if (ctx_is_players(ctx)) return SemanticGroup::Players;
+    if (kind == DescKind::Skybox || ctx_is_sky(ctx)) return SemanticGroup::Sky;
+    if (kind == DescKind::Smoke) return SemanticGroup::Smoke;
+    return SemanticGroup::World;
+}
+
+StreamObjectAction action_for_group(const RenderPassSettings& pass, SemanticGroup g) {
+    switch (g) {
+        case SemanticGroup::ViewModel:       return pass.view_model_action;
+        case SemanticGroup::Particles:       return pass.particles_action;
+        case SemanticGroup::FirstPersonLegs: return pass.first_person_legs_action;
+        case SemanticGroup::Shells:          return pass.shells_action;
+        case SemanticGroup::Weapons:         return pass.weapons_action;
+        case SemanticGroup::Players:         return pass.players_action;
+        case SemanticGroup::World:           return pass.world_action;
+        case SemanticGroup::Sky:             return pass.sky_action;
+        case SemanticGroup::Smoke:           return pass.smoke_action;
+    }
+    return StreamObjectAction::Draw;
+}
+
+// Resolves Draw / NoDraw / ZOnly into final keep(true) vs skip(false) for this CSceneLayer pass.
+// Matches AfxHookSource2/SceneSystem.cpp:737-756:
+// - Shadow passes (CSM / DrawShadowMapsForLight) always draw so shadows stay intact.
+// - ZOnly (DepthPassesOnly) draws ONLY in depth prepasses / visibility passes (excluding decals/cables/overlays/translucent),
+//   and skips all color passes so matte backgrounds remain clean while depth occlusion works 100%!
+bool should_draw_in_layer(const SceneLayerCtx& ctx, StreamObjectAction policy) {
+    if (policy == StreamObjectAction::Draw) return true;
+    if (ctx_is_shadow_pass(ctx)) return true;
+    if (policy == StreamObjectAction::ZOnly) {
+        if ((ctx_is_depth_pass(ctx) && !ctx_is_depth_only_excluded(ctx)) ||
+            ctx_is_visibility(ctx)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+StreamObjectAction to_stream_action(SceneActionFilterAction a) {
+    switch (a) {
+        case SceneActionFilterAction::Draw:   return StreamObjectAction::Draw;
+        case SceneActionFilterAction::NoDraw: return StreamObjectAction::NoDraw;
+        case SceneActionFilterAction::ZOnly:  return StreamObjectAction::ZOnly;
+    }
+    return StreamObjectAction::Draw;
+}
+
+SceneLayerCtx extract_layer_ctx(void* pSceneView, uint8_t* pSceneLayer) {
+    SceneLayerCtx ctx;
+    if (pSceneLayer) {
+        ctx.view_pass = reinterpret_cast<const char*>(pSceneLayer + cs2::offsets::CSceneLayer_m_pszViewPass);
+        ctx.flags = *reinterpret_cast<const uint32_t*>(pSceneLayer + cs2::offsets::CSceneLayer_m_nFlags);
+    }
+    void* sv = pSceneView;
+    if (!sv && pSceneLayer) {
+        sv = *reinterpret_cast<void**>(pSceneLayer + cs2::offsets::CSceneLayer_m_pSceneView);
+    }
+    if (sv) {
+        void** vt = *reinterpret_cast<void***>(sv);
+        if (vt && vt[0]) {
+            auto get_name = reinterpret_cast<const char* (*)(void*)>(vt[0]);
+            ctx.view_name = get_name(sv);
+        }
+    }
+    return ctx;
+}
+
+const char* read_material_name(const uint8_t* elem) {
+    void* mat = *reinterpret_cast<void* const*>(elem + cs2::offsets::CBaseSceneData_Material);
+    if (!mat) return nullptr;
+    void** vt = *reinterpret_cast<void***>(mat);
+    if (!vt || !vt[0]) return nullptr;
+    auto get_name = reinterpret_cast<const char* (*)(void*)>(vt[0]);
+    return get_name(mat);
+}
+
+uint32_t read_entity_handle(const uint8_t* elem) {
+    const uint8_t* so = *reinterpret_cast<const uint8_t* const*>(elem + cs2::offsets::CBaseSceneData_SceneObject);
+    if (!so) return cs2::kInvalidEHandle;
+    return *reinterpret_cast<const uint32_t*>(so + cs2::offsets::CSceneObject_m_hEntity);
+}
 
 void dispatch_draw_array(DescKind kind, VTableHook& hook,
                          void* pDesc, void* pRenderContext, uint8_t* pData, int nCount,
@@ -60,115 +271,141 @@ void dispatch_draw_array(DescKind kind, VTableHook& hook,
     }
 
     const bool picker_on = g_ent_mat_picker.is_active();
-    if (!has_pass && !picker_on) {
+    const bool filter_active = picker_on || (has_pass && !pass.is_default_pass());
+    if (!filter_active || !pData || nCount <= 0 || nCount > 65536) {
         orig(pDesc, pRenderContext, pData, nCount, pSceneView, pSceneLayer, pUnk);
         return;
     }
 
-    // Coarse pass-level toggles (sky, particles, decals, smokes, world)
-    if (has_pass) {
-        if (kind == DescKind::Skybox && !pass.do_sky) return;
-        if (kind == DescKind::Decal && !pass.do_decals) return;
-        if (kind == DescKind::Particle && !pass.do_particles) return;
-        if (kind == DescKind::Smoke && !pass.do_smoke_volumes) return;
-        if (kind == DescKind::Aggregate && !pass.do_world) return;
-    }
+    const SceneLayerCtx ctx = extract_layer_ctx(pSceneView, pSceneLayer);
 
-    // Check pass-level scope=pass actionFilter on viewPass
-    const char* view_pass = nullptr;
-    if (pSceneLayer) {
-        view_pass = reinterpret_cast<const char*>(pSceneLayer + cs2::offsets::CSceneLayer_m_pszViewPass);
-        if (has_pass && !pass.do_post_processing && view_pass &&
-            (std::strstr(view_pass, "PostProcess") || std::strstr(view_pass, "Bloom"))) {
+    // 1. Pass-level coarse checks (when picker is off)
+    if (has_pass && !picker_on) {
+        // Post-processing / bloom toggles
+        if (!pass.do_post_processing &&
+            (str_contains(ctx.view_pass, "PostProcess") || str_contains(ctx.view_pass, "Bloom"))) {
             return;
         }
-        if (has_pass && !pass.do_bloom_and_tonemapping && view_pass &&
-            (std::strstr(view_pass, "Bloom") || std::strstr(view_pass, "Tonemap"))) {
+        if (!pass.do_bloom_and_tonemapping &&
+            (str_contains(ctx.view_pass, "Bloom") || str_contains(ctx.view_pass, "Tonemap"))) {
             return;
         }
-    }
-
-    if (has_pass && pass.action_filter && !pass.action_filter->empty()) {
-        SceneActionFilterQuery pq;
-        if (view_pass && *view_pass) pq.view_pass = view_pass;
-        SceneActionFilterAction pa = SceneActionFilterAction::Draw;
-        if (pass.action_filter->match_pass(pq, pa)) {
-            if (pa == SceneActionFilterAction::NoDraw) return;
-            if (pa == SceneActionFilterAction::ZOnly) {
-                auto prev = g_tls_draw_block;
-                g_tls_draw_block = {true, false};
-                orig(pDesc, pRenderContext, pData, nCount, pSceneView, pSceneLayer, pUnk);
-                g_tls_draw_block = prev;
-                return;
+        // Overlays pass suppression (matches SceneSystem.cpp:1159-1166)
+        if (pass.overlays_action != StreamObjectAction::Draw && ctx_is_overlay_pass(ctx)) {
+            return;
+        }
+        // Pass-scope actionFilter
+        if (pass.action_filter && !pass.action_filter->empty()) {
+            SceneActionFilterQuery pq;
+            if (ctx.view_name && *ctx.view_name) pq.view_name = ctx.view_name;
+            if (ctx.view_pass && *ctx.view_pass) pq.view_pass = ctx.view_pass;
+            SceneActionFilterAction pa = SceneActionFilterAction::Draw;
+            if (pass.action_filter->match_pass(pq, pa)) {
+                if (!should_draw_in_layer(ctx, to_stream_action(pa))) return;
+            }
+        }
+        // Descriptor-level fast paths (no per-object action filter needed)
+        const bool has_obj_filter = pass.action_filter && !pass.action_filter->empty();
+        if (!has_obj_filter) {
+            if (kind == DescKind::Skybox) {
+                StreamObjectAction pol = pass.sky_action;
+                if (pol == StreamObjectAction::ZOnly) pol = StreamObjectAction::NoDraw;
+                if (!should_draw_in_layer(ctx, pol)) return;
+            } else if (kind == DescKind::Decal) {
+                StreamObjectAction pol = (pass.overlays_action == StreamObjectAction::NoDraw)
+                                             ? StreamObjectAction::NoDraw
+                                             : pass.world_action;
+                if (pol == StreamObjectAction::ZOnly) pol = StreamObjectAction::NoDraw;
+                if (!should_draw_in_layer(ctx, pol)) return;
+            } else if (ctx_is_cables(ctx)) {
+                StreamObjectAction pol = pass.world_action;
+                if (pol == StreamObjectAction::ZOnly) pol = StreamObjectAction::NoDraw;
+                if (!should_draw_in_layer(ctx, pol)) return;
+            } else if (kind == DescKind::Smoke) {
+                if (!should_draw_in_layer(ctx, pass.smoke_action)) return;
             }
         }
     }
 
-    // Per-object filtering on CBaseSceneData array (stride 0x70 on Linux!)
-    if ((picker_on || (has_pass && pass.action_filter && !pass.action_filter->empty())) &&
-        pData && nCount > 0 && nCount <= 65536) {
-        const size_t stride = cs2::offsets::CBaseSceneData_Stride;
-        std::vector<uint8_t> draw_buf;
-        std::vector<uint8_t> zonly_buf;
-        draw_buf.reserve(static_cast<size_t>(nCount) * stride);
+    // 2. Per-object filtering over CBaseSceneData array (stride 0x70 on Linux)
+    const size_t stride = cs2::offsets::CBaseSceneData_Stride;
+    thread_local std::vector<uint8_t> draw_buf;
+    draw_buf.clear();
 
-        bool modified = false;
-        for (int i = 0; i < nCount; ++i) {
-            uint8_t* elem = pData + static_cast<size_t>(i) * stride;
-            // In Linux CBaseSceneData (stride 0x70):
-            //   +0x00 CSceneObject* pObject (with m_hEntity at +0xB0)
-            //   +0x08 CMaterial2*   pMaterial
-            uint8_t* scene_obj = *reinterpret_cast<uint8_t**>(elem + 0x00);
-            uint32_t handle = cs2::kInvalidEHandle;
-            if (scene_obj) {
-                handle = *reinterpret_cast<uint32_t*>(scene_obj + cs2::offsets::CSceneObject_m_hEntity);
-            }
+    const bool has_obj_filter = has_pass && pass.action_filter && !pass.action_filter->empty();
+    bool any_skipped = false;
 
-            const char* mat_name = "";
-            if (picker_on && g_ent_mat_picker.get_hidden(mat_name, handle)) {
-                modified = true;
-                continue;
-            }
+    for (int i = 0; i < nCount; ++i) {
+        const uint8_t* elem = pData + static_cast<size_t>(i) * stride;
+        const char* mat_name = read_material_name(elem);
+        const uint32_t handle = read_entity_handle(elem);
 
-            SceneActionFilterAction act = SceneActionFilterAction::Draw;
-            if (has_pass && pass.action_filter && !pass.action_filter->empty()) {
+        bool keep = true;
+        if (picker_on && g_ent_mat_picker.get_hidden(mat_name ? mat_name : "", handle)) {
+            keep = false;
+        } else if (has_pass) {
+            StreamObjectAction policy = StreamObjectAction::Draw;
+            bool matched_af = false;
+            if (has_obj_filter) {
                 SceneActionFilterQuery q;
                 if (handle != cs2::kInvalidEHandle) q.entity_handle = handle;
-                if (view_pass && *view_pass) q.view_pass = view_pass;
+                if (ctx.view_name && *ctx.view_name) q.view_name = ctx.view_name;
+                if (ctx.view_pass && *ctx.view_pass) q.view_pass = ctx.view_pass;
                 if (mat_name && *mat_name) q.material_name = mat_name;
-                pass.action_filter->match(q, act);
+                SceneActionFilterAction af_act = SceneActionFilterAction::Draw;
+                if (pass.action_filter->match(q, af_act)) {
+                    policy = to_stream_action(af_act);
+                    matched_af = true;
+                }
             }
 
-            if (act == SceneActionFilterAction::NoDraw) {
-                modified = true;
-                continue;
-            } else if (act == SceneActionFilterAction::ZOnly) {
-                modified = true;
-                zonly_buf.insert(zonly_buf.end(), elem, elem + stride);
-                continue;
+            if (!matched_af) {
+                if (kind == DescKind::Skybox) {
+                    policy = (pass.sky_action == StreamObjectAction::ZOnly)
+                                 ? StreamObjectAction::NoDraw
+                                 : pass.sky_action;
+                } else if (kind == DescKind::Decal) {
+                    StreamObjectAction w = (pass.overlays_action == StreamObjectAction::NoDraw)
+                                               ? StreamObjectAction::NoDraw
+                                               : pass.world_action;
+                    policy = (w == StreamObjectAction::ZOnly) ? StreamObjectAction::NoDraw : w;
+                } else if (ctx_is_cables(ctx)) {
+                    policy = (pass.world_action == StreamObjectAction::ZOnly)
+                                 ? StreamObjectAction::NoDraw
+                                 : pass.world_action;
+                } else {
+                    SemanticGroup grp = classify_scene_object(kind, ctx, mat_name);
+                    policy = action_for_group(pass, grp);
+                }
             }
+
+            keep = should_draw_in_layer(ctx, policy);
+        }
+
+        if (!keep) {
+            if (!any_skipped && i > 0) {
+                draw_buf.reserve(static_cast<size_t>(nCount) * stride);
+                draw_buf.insert(draw_buf.end(), pData, pData + static_cast<size_t>(i) * stride);
+            }
+            any_skipped = true;
+            continue;
+        }
+
+        if (any_skipped) {
             draw_buf.insert(draw_buf.end(), elem, elem + stride);
         }
-
-        if (!modified) {
-            orig(pDesc, pRenderContext, pData, nCount, pSceneView, pSceneLayer, pUnk);
-            return;
-        }
-        if (!draw_buf.empty()) {
-            orig(pDesc, pRenderContext, draw_buf.data(),
-                 static_cast<int>(draw_buf.size() / stride), pSceneView, pSceneLayer, pUnk);
-        }
-        if (!zonly_buf.empty()) {
-            auto prev = g_tls_draw_block;
-            g_tls_draw_block = {true, false};
-            orig(pDesc, pRenderContext, zonly_buf.data(),
-                 static_cast<int>(zonly_buf.size() / stride), pSceneView, pSceneLayer, pUnk);
-            g_tls_draw_block = prev;
-        }
-        return;
     }
 
-    orig(pDesc, pRenderContext, pData, nCount, pSceneView, pSceneLayer, pUnk);
+    if (!any_skipped) {
+        orig(pDesc, pRenderContext, pData, nCount, pSceneView, pSceneLayer, pUnk);
+        return;
+    }
+    if (!draw_buf.empty()) {
+        // Copy out before calling orig in case of nested DrawArray calls on the same thread
+        std::vector<uint8_t> local_buf(draw_buf.begin(), draw_buf.end());
+        orig(pDesc, pRenderContext, local_buf.data(),
+             static_cast<int>(local_buf.size() / stride), pSceneView, pSceneLayer, pUnk);
+    }
 }
 
 #define DEFINE_DESC_HOOK(fn_name, kind, hook_var)                                              \
@@ -544,8 +781,11 @@ void scene_filter_set_pass_settings(const RenderPassSettings* settings) {
     }
 }
 
-const RenderPassSettings* scene_filter_get_pass_settings() {
-    return g_has_active_pass ? &g_active_pass : nullptr;
+bool scene_filter_get_pass_settings(RenderPassSettings& out_settings) {
+    std::shared_lock<std::shared_mutex> lk(g_pass_mutex);
+    if (!g_has_active_pass) return false;
+    out_settings = g_active_pass;
+    return true;
 }
 
 void hook_scene_system() {

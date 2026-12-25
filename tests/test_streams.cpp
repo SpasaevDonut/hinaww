@@ -138,16 +138,17 @@ void test_image_formats_tga_bmp_exr() {
 void test_depth_linearization() {
     StreamSettings st;
     st.capture_type = StreamCaptureType::DepthRgb;
-    st.depth_mode = StreamDepthMode::Linear;
+    st.depth_mode = StreamDepthMode::PyramidalLinear;
     st.depth_channels = StreamDepthChannels::Gray;
     st.depth_val = 7.0f;
     st.depth_val_max = 1007.0f;
 
-    // CS2 reversed-Z: at linear_depth = 507.0 -> (507 - 7) / (1007 - 7) = 0.5 -> ~127/128
+    // CS2 Source 2 uses normal-Z (0.0 = near, 1.0 = far):
+    //   d = (-far*near / z + far) / (far - near)
     float near_z = 7.0f;
     float far_z = 28000.0f;
     float linear_d = 507.0f;
-    float raw_d = near_z * (far_z - linear_d) / (linear_d * (far_z - near_z));
+    float raw_d = (-far_z * near_z / linear_d + far_z) / (far_z - near_z);
 
     ImageBuffer out;
     linearize_depth_buffer(&raw_d, 1, 1, near_z, far_z, st, out);
@@ -155,7 +156,23 @@ void test_depth_linearization() {
     CHECK(out.data.size() == 4, "1 pixel BGRA");
     CHECK(std::abs(static_cast<int>(out.data[0]) - 128) <= 2, "linearized midpoint ~128");
 
+    // Test HLAE CS2 default inverted depth range (depthVal=4096 -> depthValMax=0: near=white, far=black)
+    st.depth_val = 4096.0f;
+    st.depth_val_max = 0.0f;
+    st.depth_channels = StreamDepthChannels::Gray;
+    float z_near_obj = 1024.0f; // 25% of 4096 -> inverted output = 0.75 (~191)
+    float raw_near_obj = (-far_z * near_z / z_near_obj + far_z) / (far_z - near_z);
+    linearize_depth_buffer(&raw_near_obj, 1, 1, near_z, far_z, st, out);
+    CHECK(std::abs(static_cast<int>(out.data[0]) - 191) <= 2, "inverted HLAE default range 4096->0 gives ~191 at z=1024");
+
+    // Test viewport split [0.0, 0.95] with real CS2 near=4, far=10000
+    float raw_vp = 0.95f * ((-10000.0f * 4.0f / 1024.0f + 10000.0f) / (10000.0f - 4.0f));
+    linearize_depth_buffer(&raw_vp, 1, 1, 4.0f, 10000.0f, st, out, 0.0f, 0.95f);
+    CHECK(std::abs(static_cast<int>(out.data[0]) - 191) <= 2, "viewport split [0, 0.95] unmaps accurately");
+
     // Test EXR float output mode (DepthFZIP writes real Hammer-unit linear depth = 507.0)
+    st.depth_val = 7.0f;
+    st.depth_val_max = 1007.0f;
     st.capture_type = StreamCaptureType::DepthFZIP;
     linearize_depth_buffer(&raw_d, 1, 1, near_z, far_z, st, out);
     CHECK(out.desc.format == ImageFormat::ZFloat, "DepthFZIP -> ZFloat");
@@ -213,13 +230,19 @@ void test_mirv_streams_commands_and_presets() {
     CHECK(mgr.get_by_name("afxFfmpegProres4444") != nullptr, "afxFfmpegProres4444 exists");
     CHECK(mgr.get_by_name("afxSampler30") != nullptr, "afxSampler30 exists");
 
-    // Dispatch real mirv_streams console commands
+    // Dispatch real mirv_streams console commands (including all HLAE CS2 templates)
     CHECK(console::dispatch_local("mirv_streams add normal main"), "add normal main");
     CHECK(console::dispatch_local("mirv_streams add depth zpass"), "add depth zpass");
     CHECK(console::dispatch_local("mirv_streams add matteEntity players"), "add matteEntity players");
+    CHECK(console::dispatch_local("mirv_streams add playersMatte plr"), "add playersMatte plr");
+    CHECK(console::dispatch_local("mirv_streams add weaponsMatte wpn"), "add weaponsMatte wpn");
+    CHECK(console::dispatch_local("mirv_streams add viewModelMatte vm"), "add viewModelMatte vm");
+    CHECK(console::dispatch_local("mirv_streams add world wld"), "add world wld");
+    CHECK(console::dispatch_local("mirv_streams add particlesBlack pb"), "add particlesBlack pb");
+    CHECK(console::dispatch_local("mirv_streams add particlesWhite pw"), "add particlesWhite pw");
     CHECK(console::dispatch_local("mirv_streams edit main settings afxFfmpegYuv420p"), "edit main settings");
-    CHECK(console::dispatch_local("mirv_streams edit zpass depthVal 7"), "edit zpass depthVal");
-    CHECK(console::dispatch_local("mirv_streams edit zpass depthValMax 4000"), "edit zpass depthValMax");
+    CHECK(console::dispatch_local("mirv_streams edit zpass depthVal 4096"), "edit zpass depthVal");
+    CHECK(console::dispatch_local("mirv_streams edit zpass depthValMax 0"), "edit zpass depthValMax");
     CHECK(console::dispatch_local("mirv_streams record fps 60"), "record fps 60");
     CHECK(console::dispatch_local("mirv_streams record campath 1"), "record campath 1");
     CHECK(console::dispatch_local("mirv_streams record cam 1"), "record cam 1");
@@ -230,10 +253,14 @@ void test_mirv_streams_commands_and_presets() {
     CHECK(sink.find("main") != std::string::npos, "print lists main");
     CHECK(sink.find("zpass") != std::string::npos, "print lists zpass");
     CHECK(sink.find("players") != std::string::npos, "print lists players");
+    CHECK(sink.find("plr") != std::string::npos, "print lists plr");
+    CHECK(sink.find("wpn") != std::string::npos, "print lists wpn");
+    CHECK(sink.find("vm") != std::string::npos, "print lists vm");
+    CHECK(sink.find("wld") != std::string::npos, "print lists wld");
 
-    CHECK(console::dispatch_local("mirv_streams remove main"), "remove main");
-    CHECK(console::dispatch_local("mirv_streams remove zpass"), "remove zpass");
-    CHECK(console::dispatch_local("mirv_streams remove players"), "remove players");
+    for (const char* rm : {"main", "zpass", "players", "plr", "wpn", "vm", "wld", "pb", "pw"}) {
+        CHECK(console::dispatch_local(std::string("mirv_streams remove ") + rm), "remove stream");
+    }
     console::set_test_sink(nullptr);
 }
 

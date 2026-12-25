@@ -260,11 +260,15 @@ namespace offsets {
     inline constexpr ptrdiff_t CViewSetup_AspectRatio = 0x4D4;
     inline constexpr ptrdiff_t CViewSetup_Flags = 0x551;
 
-    // CSceneObject & CSceneLayer (libscenesystem.so)
+    // CSceneObject, CBaseSceneData & CSceneLayer (libscenesystem.so — verified via disassembly)
+    inline constexpr ptrdiff_t CSceneObject_m_pMeshInstance = 0x08;
+    inline constexpr ptrdiff_t CSceneObject_m_pDesc = 0x10;
     inline constexpr ptrdiff_t CSceneObject_m_hEntity = 0xB0;       // Linux: 0xB0 (Windows: 0xC0)
     inline constexpr ptrdiff_t CSceneLayer_m_nFlags = 0x40;
     inline constexpr ptrdiff_t CSceneLayer_m_pszViewPass = 0x4A8;
     inline constexpr ptrdiff_t CSceneLayer_m_pSceneView = 0x6E0;
+    inline constexpr ptrdiff_t CBaseSceneData_SceneObject = 0x18;
+    inline constexpr ptrdiff_t CBaseSceneData_Material = 0x20;
     inline constexpr size_t CBaseSceneData_Stride = 0x70;           // Linux: 0x70 (Windows: 0x68)
 
     // AdvanceTime state struct (libengine2.so)

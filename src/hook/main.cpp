@@ -162,6 +162,7 @@ void* hooked_set_globals(void* self, void* globals) {
 
 void* hooked_level_init_pre_entity(void* self, void* unk1, void* unk2) {
     console::log_info("LevelInitPreEntity\n");
+    vulkan_streams_on_level_init();
     g_ent_mat_picker.stop();
     g_mirv_time.on_level_init();
     void* res = nullptr;
@@ -380,6 +381,18 @@ void hooked_override_view(void* self, void* view_setup) {
     cam.height = h;
     if (near_z > 0.01f && std::isfinite(near_z)) cam.near_z = near_z;
     if (far_z > near_z && std::isfinite(far_z)) cam.far_z = far_z;
+
+    static std::atomic<bool> s_logged_view_setup{false};
+    if (!s_logged_view_setup.exchange(true)) {
+        const char* dbg = std::getenv(kEnvDebug);
+        if (dbg && std::strcmp(dbg, "1") == 0) {
+            auto* f = reinterpret_cast<const float*>(vs + 0x4B8);
+            console::log_info("[VIEWDBG] w=%d h=%d fov=%.2f +0x4B8..+0x4E8: "
+                              "[4B8]=%.2f [4BC]=%.2f [4C0]=%.2f [4C4]=%.2f [4C8]=%.2f [4CC]=%.2f "
+                              "[4D0]=%.2f [4D4]=%.2f [4D8]=%.2f [4DC]=%.2f [4E0]=%.2f [4E4]=%.2f\n",
+                              w, h, fov, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]);
+        }
+    }
 
     auto now = std::chrono::steady_clock::now();
     double cam_dt = 0.0;
@@ -631,9 +644,11 @@ void on_module_loaded(const char* filename, void* handle) {
         if (!g_addrs.resolved_scenesystem) resolve_loaded_module("libscenesystem.so");
         if (!g_scenesys_hooks_installed.exchange(true)) {
             hook_scene_system();
+            hook_scenesystem_multipass(nullptr);
         }
     } else if (base == "librendersystemvulkan.so") {
         if (!g_addrs.resolved_vulkan) resolve_loaded_module("librendersystemvulkan.so");
+        hook_rendersystem_vulkan_multipass();
     } else if (base == "libparticles.so") {
         if (!g_addrs.resolved_particles) resolve_loaded_module("libparticles.so");
         if (!g_particles_hooks_installed.exchange(true)) {

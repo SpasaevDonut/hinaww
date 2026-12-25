@@ -98,18 +98,6 @@ struct MirvNoflashState {
 };
 MirvNoflashState g_noflash;
 
-InlineHook g_flash_alpha_hook;
-using FlashMaxAlphaFn = void (*)(uint8_t* p1, uint8_t* p2, float* p3);
-
-void hooked_flash_max_alpha(uint8_t* p1, uint8_t* p2, float* p3) {
-    auto orig = g_flash_alpha_hook.trampoline<FlashMaxAlphaFn>();
-    if (!orig) return;
-    if (g_noflash.enabled && p3) {
-        *p3 = *p3 * (1.0f - std::clamp(g_noflash.amount, 0.0f, 1.0f));
-    }
-    orig(p1, p2, p3);
-}
-
 // ---------------------------------------------------------------------------
 // mirv_endofmatch state
 // ---------------------------------------------------------------------------
@@ -210,12 +198,8 @@ void mirv_commands_install_engine_hooks() {
 }
 
 void mirv_commands_install_client_hooks() {
-    if (g_addrs.client_flash_max_alpha && !g_flash_alpha_hook.is_installed()) {
-        if (g_flash_alpha_hook.install(reinterpret_cast<void*>(g_addrs.client_flash_max_alpha),
-                                       reinterpret_cast<void*>(&hooked_flash_max_alpha))) {
-            console::log_info("Hooked FlashMaxAlpha @ %p\n", reinterpret_cast<void*>(g_addrs.client_flash_max_alpha));
-        }
-    }
+    // Note: Do NOT inline-hook the string xref for "m_flFlashMaxAlpha" because on Linux CS2
+    // it resolves to schema registration (taking >3 args), not a runtime flash-alpha callback.
 }
 
 void mirv_commands_on_level_init() {

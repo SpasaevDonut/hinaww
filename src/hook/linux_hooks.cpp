@@ -850,14 +850,27 @@ uintptr_t ElfModule::find_function_start(uintptr_t runtime_va, size_t max_back) 
     const uint8_t* tb = data_.data() + text_->offset;
     size_t stop = (pos > max_back) ? (pos - max_back) : 0;
 
-    // Scan backwards for standard GCC/Clang frame prologue (`push rbp; mov rbp, rsp`)
-    // preceded by padding/ret/int3.
+    // Scan backwards for standard GCC/Clang frame prologue (`push rbp` followed by
+    // `mov rbp, rsp` either immediately or after GCC-scheduled instructions, preceded
+    // by padding/ret/int3 or sitting on a 16-byte function alignment boundary).
+    const size_t tsz = static_cast<size_t>(text_->size);
     for (size_t i = pos; i > stop; --i) {
-        if (i + 4 <= static_cast<size_t>(text_->size) &&
-            tb[i] == 0x55 && tb[i + 1] == 0x48 && tb[i + 2] == 0x89 && tb[i + 3] == 0xE5) {
-            if (i == 0 || tb[i - 1] == 0xC3 || tb[i - 1] == 0x90 ||
-                tb[i - 1] == 0xCC || tb[i - 1] == 0x00 || tb[i - 1] == 0x66) {
-                return base_ + static_cast<uintptr_t>(text_->addr + i);
+        if (tb[i] != 0x55) continue;
+        bool boundary = (i == 0 || tb[i - 1] == 0xC3 || tb[i - 1] == 0x90 ||
+                         tb[i - 1] == 0xCC || tb[i - 1] == 0x00 || tb[i - 1] == 0x66);
+        bool aligned16 = (((text_->addr + i) & 0xFu) == 0);
+        // Exact `push rbp; mov rbp, rsp`
+        if ((boundary || aligned16) &&
+            i + 4 <= tsz && tb[i + 1] == 0x48 && tb[i + 2] == 0x89 && tb[i + 3] == 0xE5) {
+            return base_ + static_cast<uintptr_t>(text_->addr + i);
+        }
+        // GCC-scheduled prologue: `int3; int3; push rbp; ...; mov rbp, rsp` within 24 bytes
+        if (i >= 2 && tb[i - 1] == 0xCC && tb[i - 2] == 0xCC) {
+            size_t lim = std::min(tsz, i + 24);
+            for (size_t j = i + 1; j + 3 <= lim; ++j) {
+                if (tb[j] == 0x48 && tb[j + 1] == 0x89 && tb[j + 2] == 0xE5) {
+                    return base_ + static_cast<uintptr_t>(text_->addr + i);
+                }
             }
         }
     }

@@ -72,6 +72,7 @@ struct ResolvedAddresses {
     uintptr_t rvk_swcl_lock_cb = 0;
     uintptr_t rvk_swcl_unlock_cb = 0;
     uintptr_t rvk_swcl_queue_callback = 0;
+    uintptr_t rvk_execute_cmd_stream = 0;
 
     // libparticles.so
     void** particles_desc_vtable = nullptr;

@@ -114,7 +114,7 @@ private:
 extern EntMatPicker g_ent_mat_picker;
 
 void scene_filter_set_pass_settings(const RenderPassSettings* settings);
-const RenderPassSettings* scene_filter_get_pass_settings();
+bool scene_filter_get_pass_settings(RenderPassSettings& out_settings);
 
 // Install hooks in libscenesystem.so (and libparticles.so / libclient.so smoke desc)
 void hook_scene_system();

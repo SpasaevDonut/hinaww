@@ -162,6 +162,13 @@ bool resolve_rendersystem_vulkan(const ElfModule& mod) {
         }
     }
 
+    // Resolve CRenderThreadVulkan::ExecuteCommandStream via its unique command-stream opcode decoder loop:
+    //   movzwl (%r14), %ebx; lea 0x4(%r14), %r12; and $0x7fff, %bx
+    auto exec_hits = mod.find_pattern("41 0F B7 1E 4D 8D 66 04 66 81 E3 FF 7F", 2);
+    if (!exec_hits.empty()) {
+        g_addrs.rvk_execute_cmd_stream = mod.find_function_start(exec_hits[0], 0x200);
+    }
+
     g_addrs.resolved_vulkan =
         g_addrs.rvk_swcl_vtable != nullptr &&
         g_addrs.rvk_swcl_commit != 0 &&

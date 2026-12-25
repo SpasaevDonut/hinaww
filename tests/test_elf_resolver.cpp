@@ -90,7 +90,12 @@ int main() {
         CHECK(mod.open_file(bin_dir + "/librendersystemvulkan.so"), "open librendersystemvulkan.so");
         CHECK(resolve_rendersystem_vulkan(mod), "resolve_rendersystem_vulkan");
         CHECK(g_addrs.rvk_swcl_vtable != nullptr, "SWCL vtable");
+        CHECK(g_addrs.rvk_swcl_commit != 0, "SWCL::Commit");
         CHECK(g_addrs.rvk_swcl_queue_callback != 0, "SWCL::QueueCallback");
+        CHECK(g_addrs.rvk_execute_cmd_stream != 0, "CRenderThreadVulkan::ExecuteCommandStream");
+        std::printf("  rvk_swcl_commit=0x%lx rvk_execute_cmd_stream=0x%lx\n",
+                    static_cast<unsigned long>(g_addrs.rvk_swcl_commit),
+                    static_cast<unsigned long>(g_addrs.rvk_execute_cmd_stream));
     }
 
     // 6. libparticles.so

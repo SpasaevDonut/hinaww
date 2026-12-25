@@ -32,6 +32,14 @@ struct VulkanHookStatus {
     bool depth_tracked = false;
 };
 VulkanHookStatus vulkan_streams_get_status();
+void vulkan_streams_on_level_init();
+
+// Exact per-pass multi-threaded Vulkan software command stream tagging
+// (wired from SWCL::Commit and CRenderThreadVulkan::ExecuteCommandStream in render_service.cpp)
+int vulkan_streams_get_engine_pass_idx();
+void vulkan_streams_tag_command_stream(void* cmd_stream, int pass_idx);
+int vulkan_streams_consume_command_stream(void* cmd_stream);
+int vulkan_streams_swap_tls_pass_idx(int new_pass_idx);
 
 // ---------------------------------------------------------------------------
 // Depth linearization (exact 1-to-1 formulas from shaders/afx_depth_ps_5_0.fxc)
@@ -39,7 +47,9 @@ VulkanHookStatus vulkan_streams_get_status();
 void linearize_depth_buffer(const float* raw_depth, int width, int height,
                             float near_z, float far_z,
                             const StreamSettings& stream,
-                            ImageBuffer& out_img);
+                            ImageBuffer& out_img,
+                            float normal_near = 0.0f,
+                            float normal_far = 1.0f);
 
 // ---------------------------------------------------------------------------
 // StreamsManager — 1-to-1 parity with HLAE CAfxStreams (Vulkan native backend)
@@ -49,11 +59,14 @@ public:
     static StreamsManager& instance();
 
     bool is_recording() const { return recording_.load(std::memory_order_acquire); }
-    bool has_preview() const { return !preview_name_.empty(); }
+    bool has_preview() const { return preview_active_.load(std::memory_order_acquire); }
+    bool need_before_ui_snapshot() const { return need_before_ui_snapshot_.load(std::memory_order_acquire); }
+    bool need_after_ui_snapshot() const { return need_after_ui_snapshot_.load(std::memory_order_acquire); }
     const std::string& preview_name() const { return preview_name_; }
 
     // Multi-pass lifecycle driven by render_service.cpp
     size_t prepare_frame_passes();
+    size_t active_pass_count() const;
     void begin_render_pass(size_t pass_index);
     void end_render_pass(size_t pass_index);
     void finish_frame();
@@ -63,7 +76,10 @@ public:
                            VkQueue queue, uint32_t queue_family,
                            VkImage swapchain_image, VkFormat swapchain_format,
                            uint32_t width, uint32_t height,
-                           VkImage main_depth_image, VkFormat main_depth_format);
+                           VkImage main_depth_image, VkFormat main_depth_format,
+                           uint32_t depth_width, uint32_t depth_height,
+                           VkImageLayout main_depth_layout,
+                           float depth_normal_near, float depth_normal_far);
 
     // Record control
     bool record_start(bool preview_only = false);
@@ -112,15 +128,24 @@ private:
         RenderPassSettings pass_settings;
         bool is_preview = false;
         bool has_depth = false;
+        bool logged_first_frame = false;
     };
 
     bool init_output_path_values();
     std::string expand_record_path(const OutputPathSetting& setting) const;
 
+    void capture_pass_locked(size_t pass_index,
+                             VkDevice device, VkPhysicalDevice phys_dev,
+                             VkQueue queue, uint32_t queue_family,
+                             VkImage present_sc_img, VkFormat present_sc_fmt,
+                             uint32_t out_width, uint32_t out_height,
+                             bool is_present);
+
     // Vulkan staging readback helper
     bool readback_vk_image(VkDevice device, VkPhysicalDevice phys_dev,
                            VkQueue queue, uint32_t queue_family,
-                           VkImage image, VkImageAspectFlags aspect,
+                           VkImage image, VkFormat image_format,
+                           VkImageAspectFlags aspect,
                            VkImageLayout initial_layout,
                            uint32_t width, uint32_t height, size_t bpp,
                            std::vector<uint8_t>& out_data);
@@ -143,6 +168,10 @@ private:
     std::string preview_name_;
 
     std::atomic<bool> recording_{false};
+    std::atomic<bool> preview_active_{false};
+    std::atomic<bool> need_before_ui_snapshot_{false};
+    std::atomic<bool> need_after_ui_snapshot_{false};
+    std::atomic<size_t> active_pass_count_{0};
     std::string record_name_;
     std::string take_name_ = "take";
     bool format_bmp_ = false;
@@ -171,6 +200,7 @@ private:
     std::shared_ptr<WorkerPool> worker_pool_;
     std::vector<ActivePass> frame_passes_;
     size_t current_pass_idx_ = 0;
+    bool frame_prepared_ = false;
 
     // Persistent Vulkan staging resources for fast readback
     VkDevice vk_device_ = VK_NULL_HANDLE;
