@@ -43,6 +43,12 @@ The launcher auto-detects your CS2 installation (scanning Steam `libraryfolders.
 ./build/hinaww --launch --res 1920x1080 --windowed 1 --args "+playdemo mydemo"
 ```
 
+## Documentation
+
+- [docs/commands.md](docs/commands.md) — `mirv_*` command reference and native console autosuggest
+- [docs/recording.md](docs/recording.md) — Multi-pass stream recording, FFmpeg presets, depth capture, and isolated config folders
+- [docs/linux-oddities.md](docs/linux-oddities.md) — Linux/CS2 quirks and built-in mitigations (including the default-on `[SceneSystem]` shadow atlas console spam filter)
+
 ---
 
 ## Safety Notice
