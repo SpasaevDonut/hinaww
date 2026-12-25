@@ -41,11 +41,14 @@ mirv_streams edit zpass settings afxFfmpegYuv420p
 ```
 
 ### Built-in FFmpeg & Sampler Presets
-- `afxFfmpeg` — lossless / default FFmpeg pipe
-- `afxFfmpegYuv420p` — H.264 YUV 4:2:0 (`libx264`)
+- `afxFfmpeg` — default H.264 preset (`libx264 -preset slow -crf 22`, auto-selects `yuv444p` from raw BGRA input, which is heavier than 4:2:0)
+- `afxFfmpegYuv420p` — H.264 YUV 4:2:0 (`libx264 -pix_fmt yuv420p`), noticeably faster and smaller for both beauty and depth passes
 - `afxFfmpegLosslessBest` / `afxFfmpegLosslessFast` — lossless H.264
 - `afxFfmpegProres4444` — Apple ProRes 4444
 - `afxSampler30` / `afxSampler60` — frame-blending motion-blur samplers (pair with higher `host_framerate`, e.g. 300–600 fps)
+
+> [!TIP]
+> Recording uses a 2-slot async Vulkan staging ring, GPU depth linearization for 8-bit `depthRgb` streams, enlarged FFmpeg pipe buffers, and background FFmpeg writer threads that flush in parallel on `mirv_streams record end`. Each take logs a `Recording stats:` breakdown (`wait`, `submit`, `cpu`, `queue`, `depthGpu`/`depthCpu`) to `~/.cache/hinaww/hinaww.log`. For multi-stream recording, prefer `afxFfmpegYuv420p` or a custom preset with `-threads` (e.g. `mirv_streams settings add ffmpeg fast "-c:v libx264 -pix_fmt yuv420p -preset veryfast -crf 18 -threads 4 {QUOTE}{AFX_OUTPUT_FILE}{QUOTE}"`) to avoid oversubscribing CPU cores alongside CS2.
 
 ### Depth Capture Modes
 - `depthMode`: `inverse`, `linear`, `logE`, `pyramidalLinear`, `pyramidalLogE`

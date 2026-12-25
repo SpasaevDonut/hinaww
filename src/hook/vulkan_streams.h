@@ -9,6 +9,7 @@
 #include <vulkan/vulkan.h>
 
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -142,6 +143,59 @@ private:
         bool logged_first_frame = false;
     };
 
+    static constexpr size_t kReadbackRingSlots = 2;
+
+    struct ReadbackJob {
+        std::shared_ptr<OutVideoStream> output;
+        size_t offset = 0;
+        size_t bytes = 0;
+        uint32_t src_w = 0;
+        uint32_t src_h = 0;
+        uint32_t out_w = 0;
+        uint32_t out_h = 0;
+        VkFormat src_fmt = VK_FORMAT_UNDEFINED;
+        bool is_gpu_depth = false;
+        bool is_cpu_depth = false;
+        bool is_alpha = false;
+        bool draw_campath = false;
+        int share_job_idx = -1;
+        CameraState cam{};
+        double cam_time = 0.0;
+        float vp_min_d = 0.0f;
+        float vp_max_d = 1.0f;
+        StreamSettings stream_cfg{};
+    };
+
+    struct ReadbackSlot {
+        VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        void* mapped = nullptr;
+        size_t capacity = 0;
+        bool coherent = true;
+        bool pending = false;
+        std::vector<ReadbackJob> jobs;
+    };
+
+    struct RecordingPerfStats {
+        bool active = false;
+        bool has_last_frame_tp = false;
+        std::chrono::steady_clock::time_point start_tp{};
+        std::chrono::steady_clock::time_point last_frame_tp{};
+        uint64_t frames_submitted = 0;
+        uint64_t frames_delivered = 0;
+        uint64_t gpu_depth_jobs = 0;
+        uint64_t cpu_depth_jobs = 0;
+        double wait_fence_ms = 0.0;
+        double submit_ms = 0.0;
+        double cpu_prep_ms = 0.0;
+        double enqueue_ms = 0.0;
+        double max_interval_ms = 0.0;
+
+        void reset() { *this = RecordingPerfStats{}; }
+    };
+
     bool init_output_path_values();
     std::string expand_record_path(const OutputPathSetting& setting) const;
 
@@ -151,8 +205,19 @@ private:
                              VkImage present_sc_img, VkFormat present_sc_fmt,
                              uint32_t out_width, uint32_t out_height,
                              bool is_present);
+    void record_frame_async_locked(VkDevice device, VkPhysicalDevice phys_dev,
+                                   VkQueue queue, uint32_t queue_family,
+                                   VkImage present_sc_img, VkFormat present_sc_fmt,
+                                   uint32_t out_width, uint32_t out_height);
+    bool ensure_ring_slot_buffer(VkDevice device, VkPhysicalDevice phys_dev,
+                                 ReadbackSlot& slot, size_t min_bytes);
+    bool ensure_depth_out_target(VkDevice device, VkPhysicalDevice phys_dev,
+                                 uint32_t width, uint32_t height);
+    void drain_ring_slot_locked(ReadbackSlot& slot);
+    void flush_pending_readbacks_locked();
+    void log_recording_perf_stats_locked(double capture_s, double close_s) const;
 
-    // Vulkan staging readback helper
+    // Vulkan staging readback helper (used for live preview CPU fallback)
     bool readback_vk_image(VkDevice device, VkPhysicalDevice phys_dev,
                            VkQueue queue, uint32_t queue_family,
                            VkImage image, VkFormat image_format,
@@ -222,6 +287,18 @@ private:
     VkDeviceMemory vk_staging_mem_ = VK_NULL_HANDLE;
     void* vk_staging_mapped_ = nullptr;
     size_t vk_staging_size_ = 0;
+
+    // Async batched readback ring (overlaps GPU transfers with frame rendering & encoding)
+    ReadbackSlot ring_slots_[kReadbackRingSlots]{};
+    size_t ring_cursor_ = 0;
+    VkImage vk_depth_out_img_ = VK_NULL_HANDLE;
+    VkDeviceMemory vk_depth_out_mem_ = VK_NULL_HANDLE;
+    VkImageView vk_depth_out_view_ = VK_NULL_HANDLE;
+    uint32_t vk_depth_out_w_ = 0;
+    uint32_t vk_depth_out_h_ = 0;
+    std::vector<float> cpu_depth_scratch_;
+    std::vector<float> cpu_depth_resampled_;
+    RecordingPerfStats perf_stats_{};
 };
 
 } // namespace hinaww
