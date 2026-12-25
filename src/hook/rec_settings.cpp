@@ -58,6 +58,10 @@ public:
             arg0, path_.get().c_str());
     }
 
+    std::vector<std::string> edit_subcommands() const override {
+        return {"format", "path"};
+    }
+
 private:
     bool use_bmp_ = false;
     OutputPathSetting path_;
@@ -94,6 +98,10 @@ public:
         }
         console::message("%s settings <settingName>\nCurrent value: %s\n",
                          arg0, target_ ? target_->name().c_str() : "(none)");
+    }
+
+    std::vector<std::string> edit_subcommands() const override {
+        return {"settings"};
     }
 
 private:
@@ -162,6 +170,10 @@ public:
             arg0, options_.c_str(),
             arg0, path_.get().c_str(),
             arg0, custom_ffmpeg_path_.empty() ? default_system_ffmpeg_path().c_str() : custom_ffmpeg_path_.c_str());
+    }
+
+    std::vector<std::string> edit_subcommands() const override {
+        return {"options", "path", "ffmpegPath"};
     }
 
 private:
@@ -238,6 +250,10 @@ public:
             arg0, strength_);
     }
 
+    std::vector<std::string> edit_subcommands() const override {
+        return {"settings", "method", "fps", "exposure", "strength"};
+    }
+
 private:
     std::shared_ptr<RecordingSetting> target_;
     OutSamplerStream::Method method_;
@@ -284,6 +300,10 @@ public:
         console::message("%s add <settingName>\n%s remove <settingName>\n%s print\n", arg0, arg0, arg0);
     }
 
+    std::vector<std::string> edit_subcommands() const override {
+        return {"add", "remove", "print"};
+    }
+
 private:
     std::vector<std::shared_ptr<RecordingSetting>> targets_;
 };
@@ -310,6 +330,10 @@ public:
         }
         console::message("%s settings <settingName>\nCurrent value: %s\n",
                          arg0, target_ ? target_->name().c_str() : "(none)");
+    }
+
+    std::vector<std::string> edit_subcommands() const override {
+        return {"settings"};
     }
 
 private:
@@ -381,6 +405,15 @@ std::shared_ptr<RecordingSetting> RecordingSettingsManager::get_by_name(const ch
 
 std::shared_ptr<RecordingSetting> RecordingSettingsManager::default_setting() const {
     return default_setting_;
+}
+
+std::vector<std::string> RecordingSettingsManager::list_names() const {
+    std::vector<std::string> names;
+    names.reserve(settings_.size());
+    for (const auto& kv : settings_) {
+        names.push_back(kv.second ? kv.second->name() : kv.first);
+    }
+    return names;
 }
 
 void RecordingSettingsManager::console(const CommandArgs& args) {

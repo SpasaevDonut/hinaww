@@ -26,6 +26,7 @@ public:
         const std::shared_ptr<WorkerPool>& pool) = 0;
 
     virtual void console_edit(const CommandArgs& args) = 0;
+    virtual std::vector<std::string> edit_subcommands() const { return {}; }
     virtual std::string describe() const { return name_; }
 
 protected:
@@ -39,6 +40,7 @@ public:
 
     std::shared_ptr<RecordingSetting> get_by_name(const char* name) const;
     std::shared_ptr<RecordingSetting> default_setting() const;
+    std::vector<std::string> list_names() const;
 
     void console(const CommandArgs& args);
 

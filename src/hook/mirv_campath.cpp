@@ -608,4 +608,62 @@ HINAWW_CON_COMMAND(mirv_campath, "Camera path creation, editing, saving, loading
     console::message("%s hold [...] - Hold campath at start and end.\n", cmd0);
 }
 
+HINAWW_CON_COMMAND_COMPLETER(mirv_campath) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1,
+            {"add", "enabled", "draw", "clear", "print", "remove", "load", "save", "edit", "select", "offset", "hold"},
+            out_suggestions);
+        return;
+    }
+
+    const char* cmd1 = args.argv(1);
+    if (iequals(cmd1, "enabled") || iequals(cmd1, "enable") || iequals(cmd1, "hold")) {
+        console::suggest_candidates(ctx, 2, {"0", "1"}, out_suggestions);
+    } else if (iequals(cmd1, "draw")) {
+        if (ctx.active_arg == 2) {
+            console::suggest_candidates(ctx, 2, {"enabled", "keyAxis", "keyCam", "keyIndex"}, out_suggestions);
+        } else if (ctx.active_arg == 3) {
+            const char* cmd2 = args.argv(2);
+            if (iequals(cmd2, "enabled") || iequals(cmd2, "keyAxis") || iequals(cmd2, "keyCam")) {
+                console::suggest_candidates(ctx, 3, {"0", "1"}, out_suggestions);
+            }
+        }
+    } else if (iequals(cmd1, "edit")) {
+        if (ctx.active_arg == 2) {
+            console::suggest_candidates(ctx, 2,
+                {"start", "duration", "position", "angles", "fov", "rotate", "anchor", "interp"},
+                out_suggestions);
+            return;
+        }
+        const char* cmd2 = args.argv(2);
+        if (ctx.active_arg == 3) {
+            if (iequals(cmd2, "start")) {
+                console::suggest_candidates(ctx, 3, {"abs", "delta+", "delta-"}, out_suggestions);
+            } else if (iequals(cmd2, "position") || iequals(cmd2, "angles") || iequals(cmd2, "fov")) {
+                console::suggest_candidates(ctx, 3, {"current"}, out_suggestions);
+            } else if (iequals(cmd2, "interp")) {
+                console::suggest_candidates(ctx, 3, {"position", "rotation", "fov"}, out_suggestions);
+            }
+            return;
+        }
+        if (ctx.active_arg == 4 && iequals(cmd2, "interp")) {
+            const char* cmd3 = args.argv(3);
+            if (iequals(cmd3, "position") || iequals(cmd3, "fov")) {
+                console::suggest_candidates(ctx, 4, {"default", "linear", "cubic"}, out_suggestions);
+            } else if (iequals(cmd3, "rotation")) {
+                console::suggest_candidates(ctx, 4, {"default", "sLinear", "sCubic"}, out_suggestions);
+            }
+        }
+    } else if (iequals(cmd1, "select")) {
+        if (ctx.active_arg == 2) {
+            console::suggest_candidates(ctx, 2, {"all", "none", "invert", "add", "current"}, out_suggestions);
+        } else if (ctx.active_arg == 3 && iequals(args.argv(2), "add")) {
+            console::suggest_candidates(ctx, 3, {"current"}, out_suggestions);
+        }
+    } else if (iequals(cmd1, "offset")) {
+        console::suggest_candidates(ctx, 2, {"none", "current"}, out_suggestions);
+    }
+}
+
 } // namespace hinaww

@@ -197,4 +197,18 @@ HINAWW_CON_COMMAND(mirv_time, "Control time behavior (curTime / resumePaused / d
     }
 }
 
+HINAWW_CON_COMMAND_COMPLETER(mirv_time) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1, {"mode", "pausedTime", "drive"}, out_suggestions);
+        return;
+    }
+    const char* cmd1 = args.argv(1);
+    if (iequals(cmd1, "mode")) {
+        console::suggest_candidates(ctx, 2, {"curTime", "resumePaused"}, out_suggestions);
+    } else if (iequals(cmd1, "drive")) {
+        console::suggest_candidates(ctx, 2, {"default"}, out_suggestions);
+    }
+}
+
 } // namespace hinaww

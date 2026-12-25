@@ -414,4 +414,23 @@ HINAWW_CON_COMMAND(mirv_cmd, "Schedule console commands by demo tick or game tim
         cmd0, cmd0, cmd0, cmd0, cmd0, cmd0, cmd0);
 }
 
+HINAWW_CON_COMMAND_COMPLETER(mirv_cmd) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1,
+            {"add", "addAt", "addTick", "addAtTick", "addCurves", "edit", "remove", "clear", "print", "enabled", "save", "load"},
+            out_suggestions);
+        return;
+    }
+
+    const char* cmd1 = args.argv(1);
+    if (iequals(cmd1, "enabled")) {
+        console::suggest_candidates(ctx, 2, {"0", "1"}, out_suggestions);
+    } else if (iequals(cmd1, "addCurves")) {
+        console::suggest_candidates(ctx, 2, {"tick", "time"}, out_suggestions);
+    } else if (iequals(cmd1, "edit")) {
+        console::suggest_candidates(ctx, 2, {"start", "startTick"}, out_suggestions);
+    }
+}
+
 } // namespace hinaww

@@ -6,6 +6,7 @@
 #include "common/string_tools.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -157,6 +158,7 @@ using SdlWarpMouseFn = void (*)(void*, float, float);
 using SdlWarpMouseGlobalFn = bool (*)(float, float);
 using SdlGetFocusFn = void* (*)();
 using SdlGetWindowFromIdFn = void* (*)(uint32_t);
+using SdlGetVideoDriverFn = const char* (*)();
 
 InlineHook g_hook_poll_event;
 InlineHook g_hook_peep_events;
@@ -178,6 +180,7 @@ SdlWarpMouseGlobalFn g_real_warp_mouse_global = nullptr;
 SdlGetFocusFn g_real_get_kbd_focus = nullptr;
 SdlGetFocusFn g_real_get_mouse_focus = nullptr;
 SdlGetWindowFromIdFn g_real_get_window_from_id = nullptr;
+SdlGetVideoDriverFn g_real_get_video_driver = nullptr;
 
 void* g_sdl_window = nullptr;
 bool g_game_wants_rel_mouse = false;
@@ -188,8 +191,10 @@ bool g_ignore_first_motion = false;
 float g_expect_warp_x = -1.0f;
 float g_expect_warp_y = -1.0f;
 int g_expect_warp_budget = 0;
-float g_warp_acc_x = 0.0f;
-float g_warp_acc_y = 0.0f;
+float g_last_motion_x = -1.0f;
+float g_last_motion_y = -1.0f;
+std::chrono::steady_clock::time_point g_last_warp_tp{};
+std::chrono::steady_clock::time_point g_last_lock_check_tp{};
 thread_local bool g_in_sdl_filter = false;
 
 bool is_camera_capture_wanted() {
@@ -238,12 +243,13 @@ void apply_pointer_lock(void* win) {
     if (has_size) {
         float cx = static_cast<float>(w / 2);
         float cy = static_cast<float>(h / 2);
-        g_warp_acc_x = 0.0f;
-        g_warp_acc_y = 0.0f;
+        g_last_motion_x = -1.0f;
+        g_last_motion_y = -1.0f;
         if (g_real_warp_mouse) {
             g_expect_warp_x = cx;
             g_expect_warp_y = cy;
             g_expect_warp_budget = 2;
+            g_last_warp_tp = std::chrono::steady_clock::now();
             g_real_warp_mouse(win, cx, cy);
         }
     }
@@ -282,22 +288,28 @@ void sync_mouse_capture(const Event* ev = nullptr) {
             if (rel_ok) {
                 g_our_capture_active = true;
                 g_ignore_first_motion = true;
-                console::log_info("MirvInput: relative mouse lock enabled (%dx%d, rel=%d grab=%d rect=%d)\n",
-                                  w, h, rel_ok ? 1 : 0, grab_ok ? 1 : 0, g_real_set_mouse_rect ? 1 : 0);
+                g_last_lock_check_tp = std::chrono::steady_clock::now();
+                const char* drv = g_real_get_video_driver ? g_real_get_video_driver() : nullptr;
+                console::log_info("MirvInput: relative mouse lock enabled (%dx%d, drv=%s rel=%d grab=%d rect=%d)\n",
+                                  w, h, drv ? drv : "?", rel_ok ? 1 : 0, grab_ok ? 1 : 0, g_real_set_mouse_rect ? 1 : 0);
             }
         }
     } else if (want && g_our_capture_active && g_sdl_window) {
-        // Re-assert lock if XWayland/compositor or game dropped grab/relative/cursor hide
-        if (!is_pointer_lock_intact(g_sdl_window)) {
-            apply_pointer_lock(g_sdl_window);
+        // Periodically verify lock without stalling every input poll
+        auto now = std::chrono::steady_clock::now();
+        if (now - g_last_lock_check_tp >= std::chrono::milliseconds(250)) {
+            g_last_lock_check_tp = now;
+            if (!is_pointer_lock_intact(g_sdl_window)) {
+                apply_pointer_lock(g_sdl_window);
+            }
         }
     } else if (!want && g_our_capture_active) {
         g_our_capture_active = false;
         g_expect_warp_x = -1.0f;
         g_expect_warp_y = -1.0f;
         g_expect_warp_budget = 0;
-        g_warp_acc_x = 0.0f;
-        g_warp_acc_y = 0.0f;
+        g_last_motion_x = -1.0f;
+        g_last_motion_y = -1.0f;
         g_mirv_input.reset_keys();
         if (g_sdl_window) {
 #ifndef HINAWW_UNIT_TEST
@@ -432,29 +444,36 @@ bool filter_event(const Event* ev) {
                 }
             }
             bool consumed = g_mirv_input.on_sdl_mouse_motion(ev->motion.xrel, ev->motion.yrel);
-            // Safety net for XWayland/tiling compositors: if logical pointer drifts away from
-            // the central zone OR accumulated travel exceeds 20% of the window (in case XI_RawMotion
-            // pins ev->motion.x/y while the compositor pointer still drifts), warp back to center.
+            // Zero-lag border safety net for XWayland/X11 when relative mode fails to pin the cursor:
+            // Only warp if the logical cursor is ACTUALLY moving AND hits the outer 24px margin,
+            // throttled to <= 20Hz so a 1000Hz-8000Hz mouse never floods X11/Wayland with warp round-trips.
             if (consumed && g_sdl_window && g_real_get_win_size && g_real_warp_mouse) {
-                g_warp_acc_x += ev->motion.xrel;
-                g_warp_acc_y += ev->motion.yrel;
-                int w = 0, h = 0;
-                if (g_real_get_win_size(g_sdl_window, &w, &h) && w > 64 && h > 64) {
-                    float x = ev->motion.x;
-                    float y = ev->motion.y;
-                    float max_dx = std::min(200.0f, w * 0.20f);
-                    float max_dy = std::min(200.0f, h * 0.20f);
-                    bool near_edge = (x < w * 0.25f || x > w * 0.75f || y < h * 0.25f || y > h * 0.75f);
-                    bool far_travel = (std::fabs(g_warp_acc_x) >= max_dx || std::fabs(g_warp_acc_y) >= max_dy);
-                    if (near_edge || far_travel) {
-                        float cx = static_cast<float>(w / 2);
-                        float cy = static_cast<float>(h / 2);
-                        g_expect_warp_x = cx;
-                        g_expect_warp_y = cy;
-                        g_expect_warp_budget = 2;
-                        g_warp_acc_x = 0.0f;
-                        g_warp_acc_y = 0.0f;
-                        g_real_warp_mouse(g_sdl_window, cx, cy);
+                const float x = ev->motion.x;
+                const float y = ev->motion.y;
+                const bool pos_moved = (g_last_motion_x >= 0.0f) &&
+                                       (std::fabs(x - g_last_motion_x) > 0.5f || std::fabs(y - g_last_motion_y) > 0.5f);
+                g_last_motion_x = x;
+                g_last_motion_y = y;
+
+                if (pos_moved) {
+                    int w = 0, h = 0;
+                    if (g_real_get_win_size(g_sdl_window, &w, &h) && w > 64 && h > 64) {
+                        const bool at_border = (x < 24.0f || x > static_cast<float>(w) - 24.0f ||
+                                                y < 24.0f || y > static_cast<float>(h) - 24.0f);
+                        if (at_border) {
+                            auto now = std::chrono::steady_clock::now();
+                            if (now - g_last_warp_tp >= std::chrono::milliseconds(50)) {
+                                float cx = static_cast<float>(w / 2);
+                                float cy = static_cast<float>(h / 2);
+                                g_expect_warp_x = cx;
+                                g_expect_warp_y = cy;
+                                g_expect_warp_budget = 2;
+                                g_last_warp_tp = now;
+                                g_last_motion_x = cx;
+                                g_last_motion_y = cy;
+                                g_real_warp_mouse(g_sdl_window, cx, cy);
+                            }
+                        }
                     }
                 }
             }
@@ -480,7 +499,7 @@ bool detour_SDL_PollEvent(Event* event) {
     bool res = false;
     while (orig(event)) {
         if (event) {
-            sync_mouse_capture(event);
+            if (!g_sdl_window) sync_mouse_capture(event);
             if (filter_event(event)) continue;
         }
         res = true;
@@ -493,26 +512,44 @@ bool detour_SDL_PollEvent(Event* event) {
 int detour_SDL_PeepEvents(Event* events, int numevents, int action, uint32_t minType, uint32_t maxType) {
     auto orig = g_dlsym_peep_events ? g_dlsym_peep_events : g_hook_peep_events.trampoline<SdlPeepEventsFn>();
     if (!orig) return 0;
-    if (!g_in_sdl_filter) {
-        g_in_sdl_filter = true;
-        sync_mouse_capture();
-        g_in_sdl_filter = false;
+    if (g_in_sdl_filter) {
+        return orig(events, numevents, action, minType, maxType);
     }
-    int n = orig(events, numevents, action, minType, maxType);
-    // action == 2 is SDL_GETEVENT; skip if called internally from SDL_PollEvent
-    if (!g_in_sdl_filter && n > 0 && action == 2 && events && g_mirv_input.camera_mode()) {
-        g_in_sdl_filter = true;
-        int out = 0;
-        for (int i = 0; i < n; ++i) {
-            sync_mouse_capture(&events[i]);
-            if (!filter_event(&events[i])) {
-                if (out != i) events[out] = events[i];
-                ++out;
+
+    g_in_sdl_filter = true;
+    sync_mouse_capture();
+
+    // action == 2 is SDL_GETEVENT. CS2's libinputsystem.so calls SDL_PeepEvents(&ev, 1, SDL_GETEVENT, ...)
+    // and exits the frame's input loop as soon as it receives 0! Therefore we MUST keep draining filtered
+    // camera events in a loop until either we have an unfiltered event to return OR the SDL queue is empty.
+    if (action == 2 && events && numevents > 0 && g_mirv_input.camera_mode()) {
+        int total_out = 0;
+        while (total_out < numevents) {
+            const int req = numevents - total_out;
+            const int n = orig(events + total_out, req, action, minType, maxType);
+            if (n <= 0) break;
+            int kept = 0;
+            for (int i = 0; i < n; ++i) {
+                Event& ev = events[total_out + i];
+                if (!g_sdl_window) sync_mouse_capture(&ev);
+                if (!filter_event(&ev)) {
+                    if (kept != i) events[total_out + kept] = ev;
+                    ++kept;
+                }
             }
+            total_out += kept;
+            if (!g_mirv_input.camera_mode()) {
+                sync_mouse_capture();
+                break;
+            }
+            if (n < req) break;
         }
         g_in_sdl_filter = false;
-        return out;
+        return total_out;
     }
+
+    int n = orig(events, numevents, action, minType, maxType);
+    g_in_sdl_filter = false;
     return n;
 }
 
@@ -592,6 +629,8 @@ void hook_sdl3(void* sdl_handle) {
         sdl3::g_real_get_win_size = reinterpret_cast<sdl3::SdlGetWindowSizeFn>(dlsym(sdl_handle, "SDL_GetWindowSize"));
     if (!sdl3::g_real_set_hint)
         sdl3::g_real_set_hint = reinterpret_cast<sdl3::SdlSetHintFn>(dlsym(sdl_handle, "SDL_SetHint"));
+    if (!sdl3::g_real_get_video_driver)
+        sdl3::g_real_get_video_driver = reinterpret_cast<sdl3::SdlGetVideoDriverFn>(dlsym(sdl_handle, "SDL_GetCurrentVideoDriver"));
     // Trigger dlsym interception to also populate real pointers for cursor/relative mode if not yet loaded
     if (!sdl3::g_real_set_rel_mouse) (void)dlsym(sdl_handle, "SDL_SetWindowRelativeMouseMode");
     if (!sdl3::g_real_set_mouse_grab) (void)dlsym(sdl_handle, "SDL_SetWindowMouseGrab");
@@ -890,6 +929,15 @@ bool MirvInput::mem_load(const std::string& path) {
     return true;
 }
 
+std::vector<std::string> MirvInput::mem_list_names() const {
+    std::vector<std::string> names;
+    names.reserve(mem_.size());
+    for (const auto& kv : mem_) {
+        names.push_back(kv.first);
+    }
+    return names;
+}
+
 // ---------------------------------------------------------------------------
 // mirv_input console command (1-to-1 with HLAE)
 // ---------------------------------------------------------------------------
@@ -1003,6 +1051,40 @@ HINAWW_CON_COMMAND(mirv_input, "Free camera input mode and saved camera states")
         "%s cfg [...] - Configure speeds & sensitivities.\n"
         "%s mem [...] - Store / recall / save / load camera states.\n",
         cmd0, cmd0, cmd0, cmd0, cmd0, cmd0, cmd0);
+}
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_input) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1,
+            {"camera", "end", "position", "angles", "fov", "cfg", "mem"},
+            out_suggestions);
+        return;
+    }
+
+    const char* cmd1 = args.argv(1);
+    if (iequals(cmd1, "cfg")) {
+        if (ctx.active_arg == 2) {
+            console::suggest_candidates(ctx, 2,
+                {"kSens", "mSens", "kMoveSpeed", "mMove", "speedBasis"},
+                out_suggestions);
+        } else if (ctx.active_arg == 3 && iequals(args.argv(2), "mMove")) {
+            console::suggest_candidates(ctx, 3, {"0", "1"}, out_suggestions);
+        }
+    } else if (iequals(cmd1, "mem")) {
+        if (ctx.active_arg == 2) {
+            console::suggest_candidates(ctx, 2,
+                {"store", "use", "remove", "print", "clear", "save", "load"},
+                out_suggestions);
+            return;
+        }
+        const char* cmd2 = args.argv(2);
+        if (ctx.active_arg == 3 && (iequals(cmd2, "use") || iequals(cmd2, "remove"))) {
+            console::suggest_candidates(ctx, 3, g_mirv_input.mem_list_names(), out_suggestions);
+        } else if (ctx.active_arg >= 4 && ctx.active_arg <= 6 && iequals(cmd2, "use")) {
+            console::suggest_candidates(ctx, ctx.active_arg, {"origin", "angles", "fov"}, out_suggestions);
+        }
+    }
 }
 
 } // namespace hinaww

@@ -47,6 +47,9 @@ private:
 };
 
 using ConCommandFn = void (*)(const CommandArgs& args);
+using ConCommandCompleteFn = void (*)(const CommandArgs& args,
+                                      const std::string& raw_line,
+                                      std::vector<std::string>& out_suggestions);
 
 // Auto-registering console command descriptor
 struct ConCommandReg {
@@ -56,18 +59,56 @@ struct ConCommandReg {
     ConCommandReg(const char* n, const char* h, ConCommandFn f);
 };
 
+// Auto-registering console autocomplete callback descriptor
+struct ConCommandCompleterReg {
+    const char* name;
+    ConCommandCompleteFn fn;
+    ConCommandCompleterReg(const char* n, ConCommandCompleteFn f);
+};
+
 #define HINAWW_CON_COMMAND(name, help)                                     \
     static void hinaww_cmd_##name(const ::hinaww::CommandArgs& args);       \
     static ::hinaww::ConCommandReg hinaww_reg_##name(#name, help,           \
                                                    &hinaww_cmd_##name);    \
     static void hinaww_cmd_##name(const ::hinaww::CommandArgs& args)
 
+#define HINAWW_CON_COMMAND_COMPLETER(name)                                                  \
+    static void hinaww_complete_##name(const ::hinaww::CommandArgs& args,                   \
+                                       const std::string& raw_line,                         \
+                                       std::vector<std::string>& out_suggestions);          \
+    static ::hinaww::ConCommandCompleterReg hinaww_compreg_##name(#name,                    \
+                                                                  &hinaww_complete_##name); \
+    static void hinaww_complete_##name(const ::hinaww::CommandArgs& args,                   \
+                                       const std::string& raw_line,                         \
+                                       std::vector<std::string>& out_suggestions)
+
 namespace console {
+
+// Console spam mitigation (CS2 SceneSystem shadow atlas allocation spam — enabled by default)
+bool is_shadow_atlas_spam_message(const char* msg);
+void set_shadow_atlas_spam_filter(bool enabled);
+bool shadow_atlas_spam_filter_enabled();
+uint64_t shadow_atlas_spam_suppressed_count();
 
 // Bind to CS2 tier0/cvar pointers when loaded
 void attach_tier0(void* tier0_handle, void* icvar_ptr);
 void register_all_commands();
 void unregister_all_commands();
+
+// Autocomplete helpers
+struct CompletionContext {
+    int active_arg = 0;       // index of the argument currently being typed (>= 1 for subcommands)
+    std::string prefix;       // partially typed text of active_arg (empty after trailing space)
+    std::string cmd_prefix;   // preserved command line prefix ending in a single space
+};
+
+CompletionContext parse_completion_context(const CommandArgs& args, const std::string& raw_line);
+void suggest_candidates(const CompletionContext& ctx, int target_arg_idx,
+                        const std::vector<std::string>& candidates,
+                        std::vector<std::string>& out_suggestions);
+std::vector<std::string> complete_local(const std::string& partial_line);
+bool query_cs2_autocomplete(const std::string& partial_line, std::vector<std::string>& out_suggestions);
+int count_visible_cvar_commands(const char* prefix);
 
 // Dispatch a command locally (useful for unit tests and internal calls)
 bool dispatch_local(const std::string& command_line);

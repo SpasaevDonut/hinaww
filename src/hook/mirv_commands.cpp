@@ -249,6 +249,35 @@ void mirv_print_status() {
     console::message("  Streams recording        : %s (dir=%s)\n",
                      StreamsManager::instance().is_recording() ? "RECORDING" : "idle",
                      StreamsManager::instance().record_name().c_str());
+    console::message("  Shadow atlas spam filter : %s (suppressed %llu)\n",
+                     console::shadow_atlas_spam_filter_enabled() ? "enabled" : "disabled",
+                     static_cast<unsigned long long>(console::shadow_atlas_spam_suppressed_count()));
+
+    if (const char* dbg = std::getenv(kEnvDebug); dbg && std::strcmp(dbg, "1") == 0) {
+        const int vis_mirv = console::count_visible_cvar_commands("mirv_");
+        console::log_info("[ACDBG] visible CCvar mirv_* commands: %d\n", vis_mirv);
+        const char* probes[] = {
+            "mirv_streams ",
+            "mirv_streams edit ",
+            "mirv_streams edit n ",
+            "mirv_streams edit n dep",
+            "mirv_streams edit n settings ",
+            "mirv_streams edit n worldAction ",
+            "mirv_campath edit interp ",
+            "mirv_input cfg ",
+        };
+        for (const char* q : probes) {
+            std::vector<std::string> res;
+            bool ok = console::query_cs2_autocomplete(q, res);
+            std::string preview;
+            for (size_t i = 0; i < res.size() && i < 6; ++i) {
+                if (!preview.empty()) preview += " | ";
+                preview += res[i];
+            }
+            console::log_info("[ACDBG] \"%s\" -> ok=%d count=%zu [%s]\n",
+                              q, ok ? 1 : 0, res.size(), preview.c_str());
+        }
+    }
 }
 
 // ===========================================================================
@@ -361,16 +390,31 @@ HINAWW_CON_COMMAND(mirv_fix, "Engine and demo timing fixes.") {
             console::message("Current value: %d\n", g_fix.voice_ui ? 1 : 0);
             return;
         }
+        if (iequals(arg1, "shadowAtlasSpam")) {
+            if (argc >= 3) {
+                console::set_shadow_atlas_spam_filter(std::atoi(args.argv(2)) != 0);
+                return;
+            }
+            console::message("%s shadowAtlasSpam 0|1 - Suppress CS2 [SceneSystem] shadow atlas console spam.\n"
+                             "Current value: %d (suppressed %llu messages)\n",
+                             arg0,
+                             console::shadow_atlas_spam_filter_enabled() ? 1 : 0,
+                             static_cast<unsigned long long>(console::shadow_atlas_spam_suppressed_count()));
+            return;
+        }
     }
     console::message(
         "%s demoClock 0|1 - Current: %d\n"
         "%s time enabled|factor|framerate - Current: enabled=%d factor=%.3f fps=%.2f\n"
         "%s forceClInterpRatio 0|1 - Current: %d\n"
-        "%s voiceUi 0|1 - Current: %d\n",
+        "%s voiceUi 0|1 - Current: %d\n"
+        "%s shadowAtlasSpam 0|1 - Current: %d (suppressed %llu)\n",
         arg0, g_fix.demo_clock ? 1 : 0,
         arg0, g_fix.time_enabled ? 1 : 0, g_fix.time_factor, g_fix.time_framerate,
         arg0, g_fix.force_cl_interp_ratio ? 1 : 0,
-        arg0, g_fix.voice_ui ? 1 : 0);
+        arg0, g_fix.voice_ui ? 1 : 0,
+        arg0, console::shadow_atlas_spam_filter_enabled() ? 1 : 0,
+        static_cast<unsigned long long>(console::shadow_atlas_spam_suppressed_count()));
 }
 
 HINAWW_CON_COMMAND(mirv_noflash, "Limit or disable flashbang blind overlay.") {
@@ -677,6 +721,121 @@ HINAWW_CON_COMMAND(mirv_info, "Print HINAWW diagnostic status, resolved hooks, V
 
 HINAWW_CON_COMMAND(hinaww_status, "Alias for mirv_info.") {
     mirv_print_status();
+}
+
+// ===========================================================================
+// Native CS2 Console Autocomplete Completers for mirv_* Commands
+// ===========================================================================
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_fov) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1, {"default", "handleZoom", "90"}, out_suggestions);
+        return;
+    }
+    if (iequals(args.argv(1), "handleZoom")) {
+        if (ctx.active_arg == 2) {
+            console::suggest_candidates(ctx, 2, {"enabled", "minUnzoomedFov"}, out_suggestions);
+        } else if (ctx.active_arg == 3) {
+            if (iequals(args.argv(2), "enabled")) {
+                console::suggest_candidates(ctx, 3, {"0", "1"}, out_suggestions);
+            } else if (iequals(args.argv(2), "minUnzoomedFov")) {
+                console::suggest_candidates(ctx, 3, {"current"}, out_suggestions);
+            }
+        }
+    }
+}
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_fix) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1,
+                                    {"demoClock", "time", "forceClInterpRatio", "voiceUi", "shadowAtlasSpam"},
+                                    out_suggestions);
+        return;
+    }
+    const char* cmd1 = args.argv(1);
+    if (iequals(cmd1, "demoClock") || iequals(cmd1, "forceClInterpRatio") ||
+        iequals(cmd1, "voiceUi") || iequals(cmd1, "shadowAtlasSpam")) {
+        console::suggest_candidates(ctx, 2, {"0", "1"}, out_suggestions);
+    } else if (iequals(cmd1, "time")) {
+        if (ctx.active_arg == 2) {
+            console::suggest_candidates(ctx, 2, {"enabled", "factor", "framerate"}, out_suggestions);
+        } else if (ctx.active_arg == 3 && iequals(args.argv(2), "enabled")) {
+            console::suggest_candidates(ctx, 3, {"0", "1"}, out_suggestions);
+        }
+    }
+}
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_noflash) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    console::suggest_candidates(ctx, 1, {"default", "0", "1"}, out_suggestions);
+}
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_endofmatch) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1, {"pause", "default"}, out_suggestions);
+    } else if (ctx.active_arg == 2 && iequals(args.argv(1), "pause")) {
+        console::suggest_candidates(ctx, 2, {"0", "1"}, out_suggestions);
+    }
+}
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_viewmodel) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1, {"enabled", "set", "default"}, out_suggestions);
+    } else if (ctx.active_arg == 2 && iequals(args.argv(1), "enabled")) {
+        console::suggest_candidates(ctx, 2, {"0", "1"}, out_suggestions);
+    }
+}
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_deathmsg) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1, {"filter", "lifetime", "lifetimeMod", "localPlayer", "debug"}, out_suggestions);
+        return;
+    }
+    const char* cmd1 = args.argv(1);
+    if (iequals(cmd1, "filter")) {
+        console::suggest_candidates(ctx, 2, {"add", "remove", "clear", "print"}, out_suggestions);
+    } else if (iequals(cmd1, "lifetime") || iequals(cmd1, "lifetimeMod") || iequals(cmd1, "localPlayer")) {
+        console::suggest_candidates(ctx, 2, {"default"}, out_suggestions);
+    } else if (iequals(cmd1, "debug")) {
+        console::suggest_candidates(ctx, 2, {"0", "1"}, out_suggestions);
+    }
+}
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_replace_name) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1, {"filter", "debug"}, out_suggestions);
+        return;
+    }
+    if (iequals(args.argv(1), "filter")) {
+        console::suggest_candidates(ctx, 2, {"add", "remove", "clear", "print"}, out_suggestions);
+    } else if (iequals(args.argv(1), "debug")) {
+        console::suggest_candidates(ctx, 2, {"0", "1"}, out_suggestions);
+    }
+}
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_sky) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    console::suggest_candidates(ctx, 1, {"load", "default"}, out_suggestions);
+}
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_panorama) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1, {"visible", "mouseEnabled"}, out_suggestions);
+    } else if (ctx.active_arg == 2 && (iequals(args.argv(1), "visible") || iequals(args.argv(1), "mouseEnabled"))) {
+        console::suggest_candidates(ctx, 2, {"0", "1"}, out_suggestions);
+    }
+}
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_glow) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    console::suggest_candidates(ctx, 1, {"0", "1"}, out_suggestions);
 }
 
 } // namespace hinaww

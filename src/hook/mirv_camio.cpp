@@ -361,4 +361,18 @@ HINAWW_CON_COMMAND(mirv_fov_scaling, "Set default FOV scaling") {
         arg0, fov_scaling_to_str(g_fov_scaling), fov_scaling_to_str(get_default_fov_scaling()));
 }
 
+HINAWW_CON_COMMAND_COMPLETER(mirv_camio) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1, {"export", "import"}, out_suggestions);
+    } else if (ctx.active_arg == 2 && (iequals(args.argv(1), "export") || iequals(args.argv(1), "import"))) {
+        console::suggest_candidates(ctx, 2, {"start", "end"}, out_suggestions);
+    }
+}
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_fov_scaling) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    console::suggest_candidates(ctx, 1, {"default", "none", "alienSwarm", "sdk2013Restricted"}, out_suggestions);
+}
+
 } // namespace hinaww

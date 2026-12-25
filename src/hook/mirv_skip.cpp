@@ -105,4 +105,18 @@ HINAWW_CON_COMMAND(mirv_skip, "Skip demo ticks or time") {
         "mirv_skip time [...] - skip demo time\n");
 }
 
+HINAWW_CON_COMMAND_COMPLETER(mirv_skip) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1, {"tick", "time"}, out_suggestions);
+        return;
+    }
+    const char* cmd1 = args.argv(1);
+    if (iequals(cmd1, "tick")) {
+        console::suggest_candidates(ctx, 2, {"to"}, out_suggestions);
+    } else if (iequals(cmd1, "time")) {
+        console::suggest_candidates(ctx, 2, {"to", "toGame"}, out_suggestions);
+    }
+}
+
 } // namespace hinaww

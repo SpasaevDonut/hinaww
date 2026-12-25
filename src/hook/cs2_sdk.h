@@ -187,7 +187,10 @@ namespace vidx {
     inline constexpr size_t CCvar_FindConVar = 11;
     inline constexpr size_t CCvar_CallChangeCallback = 14;
     inline constexpr size_t CCvar_FindCommand = 17;
+    inline constexpr size_t CCvar_FindFirstCommand = 18;
+    inline constexpr size_t CCvar_FindNextCommand = 19;
     inline constexpr size_t CCvar_DispatchConCommand = 20;
+    inline constexpr size_t CCvar_AutoComplete = 37;
     inline constexpr size_t CCvar_GetCvar = 41;
     inline constexpr size_t CCvar_RegisterConCommand = 42;
     inline constexpr size_t CCvar_UnregisterConCommand = 43;
@@ -249,7 +252,12 @@ namespace vidx {
 
 // Verified CS2 Linux struct offsets
 namespace offsets {
-    // CViewSetup (embedded at CViewRender + 0x10; also passed directly to SetUpView as rsi/r14)
+    // CViewRender (libclient.so — verified via CViewRender::MakeMatrices disassembly & matches HLAE)
+    inline constexpr ptrdiff_t CViewRender_ViewSetup = 0x10;
+    inline constexpr ptrdiff_t CViewRender_ProjectionMatrix = 0x218;
+    inline constexpr ptrdiff_t CViewRender_WorldToScreenMatrix = 0x298;
+
+    // CViewSetup (embedded at CViewRender + 0x10; also passed directly to OverrideView as rsi/r14)
     inline constexpr ptrdiff_t CViewSetup_Width = 0x430;
     inline constexpr ptrdiff_t CViewSetup_Height = 0x438;
     inline constexpr ptrdiff_t CViewSetup_Fov = 0x498;

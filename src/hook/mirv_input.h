@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace hinaww {
 
@@ -49,6 +50,7 @@ public:
     void mem_clear() { mem_.clear(); }
     bool mem_save(const std::string& path) const;
     bool mem_load(const std::string& path);
+    std::vector<std::string> mem_list_names() const;
 
     // Config accessors
     double kbd_sens = 1.0;
