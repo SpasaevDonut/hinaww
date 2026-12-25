@@ -2,6 +2,7 @@
 
 **HinaWW** (*HinaWW Is Not A Wine Wrapper*) is a minimalist, pure C/C++ native Linux implementation of [HLAE (`AfxHookSource2`)](https://github.com/advancedfx/advancedfx) for **Counter-Strike 2** native Linux build.
 
+
 ## Building
 
 ### Dependencies
@@ -24,7 +25,6 @@ This produces:
 - `build/libhinaww.so` — the `LD_PRELOAD` hook library
 - `build/hinaww` — the minimalist GTK4 + CLI launcher
 
----
 
 ## Usage
 
