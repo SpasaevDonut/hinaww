@@ -23,7 +23,7 @@ ctest --test-dir build --output-on-failure
 
 This produces:
 - `build/libhinaww.so` — the `LD_PRELOAD` hook library
-- `build/hinaww` — the minimalist GTK4 + CLI launcher
+- `build/hinaww` — GTK4/CLI launcher
 
 
 ## Usage
