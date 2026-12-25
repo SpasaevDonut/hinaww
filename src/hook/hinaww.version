@@ -1,0 +1,11 @@
+{
+    global:
+        dlopen;
+        dlsym;
+        open;
+        open64;
+        fopen;
+        fopen64;
+    local:
+        *;
+};
