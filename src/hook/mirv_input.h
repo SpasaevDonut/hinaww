@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -47,7 +48,10 @@ public:
     bool mem_use(const std::string& name, bool use_origin, bool use_angles, bool use_fov);
     bool mem_remove(const std::string& name);
     void mem_print() const;
-    void mem_clear() { mem_.clear(); }
+    void mem_clear() {
+        std::lock_guard<std::mutex> lk(mem_mutex_);
+        mem_.clear();
+    }
     bool mem_save(const std::string& path) const;
     bool mem_load(const std::string& path);
     std::vector<std::string> mem_list_names() const;
@@ -114,6 +118,7 @@ private:
     bool lmb_down_ = false;
     bool rmb_down_ = false;
 
+    mutable std::mutex mem_mutex_;
     std::map<std::string, SavedState> mem_;
 };
 

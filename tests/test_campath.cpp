@@ -113,10 +113,14 @@ void test_campath_splines_and_commands() {
     CHECK_NEAR(cam.x, 0.0, 1e-3, "offset matches t=10");
     CHECK(console::dispatch_local("mirv_campath offset none"), "reset offset");
 
-    // Test edit start & duration (exact HLAE syntax: edit start abs <t>)
+    // Test edit start & duration (exact HLAE syntax: edit start abs <t> / delta(+|-)<t>)
     CHECK(console::dispatch_local("mirv_campath edit start abs 20"), "edit start abs 20");
     CHECK_NEAR(g_campath.lower_bound(), 20.0, 1e-5, "lower bound moved to 20");
     CHECK_NEAR(g_campath.upper_bound(), 26.0, 1e-5, "upper bound moved to 26");
+    CHECK(console::dispatch_local("mirv_campath edit start DELTA+2"), "case-insensitive DELTA+2");
+    CHECK_NEAR(g_campath.lower_bound(), 22.0, 1e-5, "lower bound shifted to 22");
+    CHECK(console::dispatch_local("mirv_campath edit start delta-2"), "delta-2");
+    CHECK_NEAR(g_campath.lower_bound(), 20.0, 1e-5, "lower bound restored to 20");
 
     CHECK(console::dispatch_local("mirv_campath edit duration 12"), "edit duration 12");
     CHECK_NEAR(g_campath.duration(), 12.0, 1e-5, "duration scaled to 12");

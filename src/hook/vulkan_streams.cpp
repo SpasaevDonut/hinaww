@@ -5365,9 +5365,12 @@ void StreamsManager::console_preview(const CommandArgs& args) {
         console::warning("AFXERROR: can not be changed during recording.\n");
         return;
     }
-    if (!streams_.count(name)) {
-        console::warning("AFXERROR: No stream named \"%s\" exists.\n", name);
-        return;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (!streams_.count(name)) {
+            console::warning("AFXERROR: No stream named \"%s\" exists.\n", name);
+            return;
+        }
     }
     preview_name_ = name;
     preview_active_.store(true, std::memory_order_release);
@@ -5643,12 +5646,23 @@ HINAWW_CON_COMMAND_COMPLETER(mirv_streams) {
             return;
         }
         if (ctx.active_arg >= 5 && iequals(opt, "actionFilter") && iequals(args.argv(4), "addEx")) {
-            console::suggest_candidates(ctx, ctx.active_arg,
-                {"action=draw", "action=noDraw", "action=zOnly",
-                 "scope=object", "scope=pass",
-                 "name=", "modelName=", "className=", "viewName=", "viewPass=",
-                 "handle=", "parentHandle=", "rootHandle="},
-                out_suggestions);
+            bool has_action = false;
+            bool has_scope = false;
+            for (int i = 5; i < ctx.active_arg && i < args.argc(); ++i) {
+                if (istarts_with(args.argv(i), "action=")) has_action = true;
+                if (istarts_with(args.argv(i), "scope=")) has_scope = true;
+            }
+            std::vector<std::string> opts;
+            if (!has_action) {
+                opts.insert(opts.end(), {"action=draw", "action=noDraw", "action=zOnly"});
+            }
+            if (!has_scope) {
+                opts.insert(opts.end(), {"scope=object", "scope=pass"});
+            }
+            opts.insert(opts.end(),
+                {"name=", "modelName=", "className=", "viewName=", "viewPass=",
+                 "handle=", "parentHandle=", "rootHandle="});
+            console::suggest_candidates(ctx, ctx.active_arg, opts, out_suggestions);
             return;
         }
         return;
@@ -5713,22 +5727,30 @@ HINAWW_CON_COMMAND_COMPLETER(mirv_streams) {
         }
         const char* cmd2 = args.argv(2);
         if (ctx.active_arg == 3) {
-            if (iequals(cmd2, "edit") || iequals(cmd2, "remove")) {
+            if (iequals(cmd2, "edit")) {
                 console::suggest_candidates(ctx, 3, RecordingSettingsManager::instance().list_names(), out_suggestions);
+            } else if (iequals(cmd2, "remove")) {
+                console::suggest_candidates(ctx, 3, RecordingSettingsManager::instance().list_removable_names(), out_suggestions);
             } else if (iequals(cmd2, "add")) {
                 console::suggest_candidates(ctx, 3, {"ffmpeg", "ffmpegEx", "sampler", "multi", "interleave"}, out_suggestions);
             }
             return;
         }
         if (iequals(cmd2, "edit")) {
+            auto s = RecordingSettingsManager::instance().get_by_name(args.argv(3));
+            if (!s) return;
+            const auto subcmds = s->edit_subcommands();
             if (ctx.active_arg == 4) {
-                if (auto s = RecordingSettingsManager::instance().get_by_name(args.argv(3))) {
-                    console::suggest_candidates(ctx, 4, s->edit_subcommands(), out_suggestions);
-                }
+                console::suggest_candidates(ctx, 4, subcmds, out_suggestions);
                 return;
             }
             if (ctx.active_arg == 5) {
                 const char* opt = args.argv(4);
+                bool valid_opt = false;
+                for (const auto& sc : subcmds) {
+                    if (iequals(sc, opt)) { valid_opt = true; break; }
+                }
+                if (!valid_opt) return;
                 if (iequals(opt, "format")) {
                     console::suggest_candidates(ctx, 5, {"tga", "bmp"}, out_suggestions);
                 } else if (iequals(opt, "method")) {

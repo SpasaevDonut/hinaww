@@ -22,61 +22,13 @@ extern cs2::EngineClientWrap g_engine_client;
 #endif
 
 // ---------------------------------------------------------------------------
-// Exact Source 2 CS2 ABI structs for CCvar::RegisterConCommand & AutoComplete
-// Verified directly against native Linux libtier0.so & libpanoramauiclient.so
+// Source 2 CS2 console callback bridges & CCvar helpers
 // ---------------------------------------------------------------------------
 namespace {
 
-template <typename T, size_t MAX_SIZE>
-struct S2UtlVectorFixedGrowable {
-    int m_Size;
-    int m_Pad;
-    T* m_pMemory;
-    int m_nAllocationCount;
-    int m_nGrowSize;
-    T m_pFixedMemory[MAX_SIZE];
-
-    int count() const { return m_Size; }
-    const T* base() const { return m_pMemory; }
-};
-
-struct S2CCommand {
-    int m_nArgv0Size;
-    int m_Pad;
-    S2UtlVectorFixedGrowable<char, 512> m_ArgSBuffer;
-    S2UtlVectorFixedGrowable<char, 512> m_ArgvBuffer;
-    S2UtlVectorFixedGrowable<char*, 64> m_Args;
-};
-static_assert(offsetof(S2CCommand, m_Args) == 0x438, "S2CCommand::m_Args must be at +0x438");
-
-struct S2UtlString {
-    char* m_pString = nullptr;
-};
-static_assert(sizeof(S2UtlString) == 8, "S2UtlString must be 8 bytes");
-
-struct S2UtlVectorStr {
-    int32_t m_Size = 0;
-    int32_t m_Pad = 0;
-    S2UtlString* m_pMemory = nullptr;
-    int32_t m_nAllocationCount = 0;
-    int32_t m_nGrowSize = 0;
-};
-static_assert(sizeof(S2UtlVectorStr) == 24, "S2UtlVectorStr must be 24 bytes");
-
-struct S2ConVarHandle {
-    uint32_t value = 0xFFFFFFFFu;
-    uint32_t pad = 0;
-    bool is_valid() const { return value != 0xFFFFFFFFu; }
-};
-
-struct S2CvarIterator {
-    size_t index = static_cast<uint16_t>(-1);
-    bool is_valid() const { return index != static_cast<uint16_t>(-1); }
-};
-
 class S2CommandArgsWrap : public CommandArgs {
 public:
-    explicit S2CommandArgsWrap(const S2CCommand* cmd) : cmd_(cmd) {}
+    explicit S2CommandArgsWrap(const cs2::CCommand* cmd) : cmd_(cmd) {}
     int argc() const override {
         return cmd_ ? cmd_->m_Args.count() : 0;
     }
@@ -86,38 +38,15 @@ public:
         return (base && base[index]) ? base[index] : "";
     }
 private:
-    const S2CCommand* cmd_;
+    const cs2::CCommand* cmd_;
 };
-
-class IS2CommandCallback {
-public:
-    virtual void CommandCallback(void* ctx, S2CCommand* args) = 0;
-};
-
-class IS2CompletionCallback {
-public:
-    virtual void CommandCompletionCallback(const S2CCommand* partial, S2UtlVectorStr* out) = 0;
-};
-
-struct S2CCmd {
-    const char* m_pszName = nullptr;                        // +0x00
-    const char* m_pszHelpString = nullptr;                  // +0x08
-    int64_t m_nFlags = 0;                                   // +0x10
-    IS2CommandCallback* m_pCommandCallback = nullptr;       // +0x18
-    size_t m_CommandCallbackFlags = 0x0101;                 // +0x20
-    IS2CompletionCallback* m_pCompletionCallback = nullptr; // +0x28
-    size_t m_CompletionCallbackFlags = 0x01;                // +0x30 (0 = fn ptr, 1 = interface*)
-    S2CvarIterator m_NextCommand;                           // +0x38
-};
-static_assert(offsetof(S2CCmd, m_pCompletionCallback) == 0x28, "S2CCmd::m_pCompletionCallback must be at +0x28");
-static_assert(offsetof(S2CCmd, m_CompletionCallbackFlags) == 0x30, "S2CCmd::m_CompletionCallbackFlags must be at +0x30");
 
 using Tier0MsgFn = void (*)(const char*, ...);
 using Tier0AllocFn = void* (*)(size_t);
 using Tier0ReallocFn = void* (*)(void*, size_t);
 using Tier0FreeFn = void (*)(void*);
-using Tier0UtlStrSetFn = void (*)(S2UtlString*, const char*);
-using Tier0UtlStrPurgeFn = void (*)(S2UtlString*);
+using Tier0UtlStrSetFn = void (*)(cs2::CUtlString*, const char*);
+using Tier0UtlStrPurgeFn = void (*)(cs2::CUtlString*);
 
 void* g_icvar = nullptr;
 Tier0MsgFn g_tier0_msg = nullptr;
@@ -225,7 +154,7 @@ ConCommandCompleteFn find_completer_fn(const char* cmd_name) {
     return nullptr;
 }
 
-std::string extract_raw_command_line(const S2CCommand* partial) {
+std::string extract_raw_command_line(const cs2::CCommand* partial) {
     if (!partial) return {};
     if (partial->m_ArgSBuffer.base() && partial->m_ArgSBuffer.count() > 0) {
         const char* buf = partial->m_ArgSBuffer.base();
@@ -246,57 +175,91 @@ std::string extract_raw_command_line(const S2CCommand* partial) {
     return joined;
 }
 
-void push_s2_suggestions(S2UtlVectorStr* out, const std::vector<std::string>& items) {
-    if (!out || items.empty()) return;
-    if (!g_tier0_alloc || !g_tier0_realloc || !g_tier0_utlstr_set) return;
+void push_s2_suggestions(cs2::CUtlVectorStr* out, const std::vector<std::string>& items) {
+    if (!out || items.empty() || out->m_Size < 0) return;
+    if (!g_tier0_utlstr_set) return;
 
-    const int32_t cur_size = std::max(0, out->m_Size);
-    const size_t max_add = (static_cast<size_t>(cur_size) < kMaxAutoCompleteResults)
-                               ? std::min(items.size(), kMaxAutoCompleteResults - static_cast<size_t>(cur_size))
-                               : 0;
+    const size_t cur_size = static_cast<size_t>(out->m_Size);
+    if (cur_size >= kMaxAutoCompleteResults) return;
+    size_t max_add = std::min(items.size(), kMaxAutoCompleteResults - cur_size);
     if (max_add == 0) return;
 
-    const int32_t needed = cur_size + static_cast<int32_t>(max_add);
-    if (out->m_nAllocationCount < needed || !out->m_pMemory) {
-        int32_t new_cap = std::max(needed, std::max(16, out->m_nAllocationCount * 2));
-        const size_t bytes = static_cast<size_t>(new_cap) * sizeof(S2UtlString);
-        void* mem = out->m_pMemory ? g_tier0_realloc(out->m_pMemory, bytes) : g_tier0_alloc(bytes);
-        if (!mem) return;
-        out->m_pMemory = static_cast<S2UtlString*>(mem);
-        out->m_nAllocationCount = new_cap;
+    const size_t cur_cap = (out->m_pMemory && out->m_nAllocationCount > 0)
+                               ? static_cast<size_t>(out->m_nAllocationCount)
+                               : 0;
+
+    if (out->is_non_growable_external()) {
+        // External read-only / non-growable buffer: never reallocate; clamp to available slots.
+        if (!out->m_pMemory || cur_size >= cur_cap) return;
+        max_add = std::min(max_add, cur_cap - cur_size);
+    } else if (cur_cap < cur_size + max_add || !out->m_pMemory) {
+        const size_t needed = cur_size + max_add;
+        const size_t doubled = (cur_cap <= (kMaxAutoCompleteResults * 2)) ? (cur_cap * 2) : needed;
+        const size_t new_cap = std::max(needed, std::max<size_t>(16, doubled));
+        const size_t bytes = new_cap * sizeof(cs2::CUtlString);
+
+        void* mem = nullptr;
+        if (out->is_fixed_growable()) {
+            // Transitioning from CUtlVectorFixedGrowable inline buffer -> heap:
+            // NEVER pass an inline/stack pointer to realloc; allocate fresh, copy, clear external bit.
+            if (!g_tier0_alloc) return;
+            mem = g_tier0_alloc(bytes);
+            if (!mem) return;
+            if (out->m_pMemory && cur_size > 0) {
+                std::memcpy(mem, out->m_pMemory, cur_size * sizeof(cs2::CUtlString));
+            }
+            out->m_nGrowSize = static_cast<int32_t>(static_cast<uint32_t>(out->m_nGrowSize) & 0x3fffffffu);
+        } else if (out->m_pMemory) {
+            if (!g_tier0_realloc) return;
+            mem = g_tier0_realloc(out->m_pMemory, bytes);
+            if (!mem) return;
+        } else {
+            if (!g_tier0_alloc) return;
+            mem = g_tier0_alloc(bytes);
+            if (!mem) return;
+        }
+
+        out->m_pMemory = static_cast<cs2::CUtlString*>(mem);
+        out->m_nAllocationCount = static_cast<int32_t>(new_cap);
     }
 
     for (size_t i = 0; i < max_add; ++i) {
-        S2UtlString& slot = out->m_pMemory[out->m_Size];
+        cs2::CUtlString& slot = out->m_pMemory[out->m_Size];
         slot.m_pString = nullptr;
         g_tier0_utlstr_set(&slot, items[i].c_str());
         ++out->m_Size;
     }
 }
 
-class S2CmdBridge : public IS2CommandCallback {
+class S2CmdBridge final : public cs2::ICommandCallback {
 public:
     explicit S2CmdBridge(ConCommandFn fn) : fn_(fn) {}
-    void CommandCallback(void* /*ctx*/, S2CCommand* args) override {
-        if (fn_ && args) {
+    void CommandCallback(void* /*ctx*/, cs2::CCommand* args) override {
+        if (!fn_ || !args) return;
+        try {
             S2CommandArgsWrap wrap(args);
             fn_(wrap);
+        } catch (...) {
         }
     }
 private:
     ConCommandFn fn_;
 };
 
-class S2CompletionBridge : public IS2CompletionCallback {
+class S2CompletionBridge final : public cs2::ICommandCompletionCallback {
 public:
     explicit S2CompletionBridge(ConCommandCompleteFn fn) : fn_(fn) {}
-    void CommandCompletionCallback(const S2CCommand* partial, S2UtlVectorStr* out) override {
-        if (!fn_ || !partial || !out) return;
-        S2CommandArgsWrap wrap(partial);
-        std::string raw_line = extract_raw_command_line(partial);
-        std::vector<std::string> suggestions;
-        fn_(wrap, raw_line, suggestions);
-        push_s2_suggestions(out, suggestions);
+    int CommandCompletionCallback(const cs2::CCommand* partial, cs2::CUtlVectorStr* out) override {
+        if (!fn_ || !partial || !out) return out ? out->m_Size : 0;
+        try {
+            S2CommandArgsWrap wrap(partial);
+            std::string raw_line = extract_raw_command_line(partial);
+            std::vector<std::string> suggestions;
+            fn_(wrap, raw_line, suggestions);
+            push_s2_suggestions(out, suggestions);
+        } catch (...) {
+        }
+        return out->m_Size;
     }
 private:
     ConCommandCompleteFn fn_;
@@ -306,14 +269,16 @@ struct RegisteredCmd {
     ConCommandReg* reg = nullptr;
     std::unique_ptr<S2CmdBridge> bridge;
     std::unique_ptr<S2CompletionBridge> comp_bridge;
-    std::unique_ptr<S2CCmd> ccmd;
-    S2CvarIterator handle;
+    std::unique_ptr<cs2::ConCommandCreation> ccmd;
+    cs2::CvarIterator handle;
     bool registered = false;
 };
 
+// Intentionally leaked across process exit unless unregister_all_commands() is called,
+// so CCvar never holds dangling callback pointers during __cxa_finalize teardown.
 std::vector<RegisteredCmd>& active_cmds() {
-    static std::vector<RegisteredCmd> v;
-    return v;
+    static auto* v = new std::vector<RegisteredCmd>();
+    return *v;
 }
 
 void write_log_line(const char* prefix, const char* text) {
@@ -420,19 +385,36 @@ bool icontains(const std::string& hay, const std::string& needle) {
     return false;
 }
 
+bool ends_inside_unclosed_quote(const std::string& line) {
+    bool in_quote = false;
+    for (char c : line) {
+        if (c == '"') in_quote = !in_quote;
+    }
+    return in_quote;
+}
+
 std::string quote_if_spaced(const std::string& token) {
-    if (token.find_first_of(" \t") == std::string::npos) return token;
-    return "\"" + token + "\"";
+    if (token.empty()) return "\"\"";
+    if (token.find_first_of(" \t\r\n;\"") == std::string::npos) return token;
+    std::string out;
+    out.reserve(token.size() + 2);
+    out.push_back('"');
+    for (char c : token) {
+        if (c != '"') out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
 }
 
 void register_one_command(RegisteredCmd& item) {
     if (!g_icvar || item.registered || !item.reg) return;
     item.bridge = std::make_unique<S2CmdBridge>(item.reg->fn);
-    item.ccmd = std::make_unique<S2CCmd>();
+    item.ccmd = std::make_unique<cs2::ConCommandCreation>();
     item.ccmd->m_pszName = item.reg->name;
     item.ccmd->m_pszHelpString = item.reg->help;
     item.ccmd->m_nFlags = 0;
     item.ccmd->m_pCommandCallback = item.bridge.get();
+    item.ccmd->m_CompletionCallbackFlags = 0;
 
     if (auto comp_fn = find_completer_fn(item.reg->name)) {
         item.comp_bridge = std::make_unique<S2CompletionBridge>(comp_fn);
@@ -441,7 +423,7 @@ void register_one_command(RegisteredCmd& item) {
     }
 
     void** vt = *reinterpret_cast<void***>(g_icvar);
-    auto fn_reg = reinterpret_cast<S2CvarIterator (*)(void*, S2CCmd*, int64_t)>(
+    auto fn_reg = reinterpret_cast<cs2::CvarIterator (*)(void*, cs2::ConCommandCreation*, int64_t)>(
         vt[cs2::vidx::CCvar_RegisterConCommand]);
     item.handle = fn_reg(g_icvar, item.ccmd.get(), 0);
     item.registered = true;
@@ -540,13 +522,13 @@ uint64_t shadow_atlas_spam_suppressed_count() {
 
 void attach_tier0(void* tier0_handle, void* icvar_ptr) {
     if (tier0_handle) {
-        g_tier0_msg = reinterpret_cast<Tier0MsgFn>(dlsym(tier0_handle, "Msg"));
-        g_tier0_warning = reinterpret_cast<Tier0MsgFn>(dlsym(tier0_handle, "Warning"));
-        g_tier0_alloc = reinterpret_cast<Tier0AllocFn>(dlsym(tier0_handle, "MemAlloc_AllocFunc"));
-        g_tier0_realloc = reinterpret_cast<Tier0ReallocFn>(dlsym(tier0_handle, "MemAlloc_ReallocFunc"));
-        g_tier0_free = reinterpret_cast<Tier0FreeFn>(dlsym(tier0_handle, "MemAlloc_FreeFunc"));
-        g_tier0_utlstr_set = reinterpret_cast<Tier0UtlStrSetFn>(dlsym(tier0_handle, "_ZN10CUtlString3SetEPKc"));
-        g_tier0_utlstr_purge = reinterpret_cast<Tier0UtlStrPurgeFn>(dlsym(tier0_handle, "_ZN10CUtlString5PurgeEv"));
+        if (!g_tier0_msg) g_tier0_msg = reinterpret_cast<Tier0MsgFn>(dlsym(tier0_handle, "Msg"));
+        if (!g_tier0_warning) g_tier0_warning = reinterpret_cast<Tier0MsgFn>(dlsym(tier0_handle, "Warning"));
+        if (!g_tier0_alloc) g_tier0_alloc = reinterpret_cast<Tier0AllocFn>(dlsym(tier0_handle, "MemAlloc_AllocFunc"));
+        if (!g_tier0_realloc) g_tier0_realloc = reinterpret_cast<Tier0ReallocFn>(dlsym(tier0_handle, "MemAlloc_ReallocFunc"));
+        if (!g_tier0_free) g_tier0_free = reinterpret_cast<Tier0FreeFn>(dlsym(tier0_handle, "MemAlloc_FreeFunc"));
+        if (!g_tier0_utlstr_set) g_tier0_utlstr_set = reinterpret_cast<Tier0UtlStrSetFn>(dlsym(tier0_handle, "_ZN10CUtlString3SetEPKc"));
+        if (!g_tier0_utlstr_purge) g_tier0_utlstr_purge = reinterpret_cast<Tier0UtlStrPurgeFn>(dlsym(tier0_handle, "_ZN10CUtlString5PurgeEv"));
 #ifndef HINAWW_UNIT_TEST
         if (!g_logging_internal_hook.is_installed()) {
             if (void* target = resolve_logging_internal_target(tier0_handle)) {
@@ -557,7 +539,7 @@ void attach_tier0(void* tier0_handle, void* icvar_ptr) {
         }
 #endif
     }
-    if (icvar_ptr) {
+    if (icvar_ptr && !g_icvar) {
         g_icvar = icvar_ptr;
     }
 }
@@ -598,6 +580,7 @@ CompletionContext parse_completion_context(const CommandArgs& args, const std::s
     if (argc <= 0) return ctx;
 
     const bool trailing_space = !raw_line.empty() &&
+                                !ends_inside_unclosed_quote(raw_line) &&
                                 std::isspace(static_cast<unsigned char>(raw_line.back()));
     if (trailing_space) {
         ctx.active_arg = argc;
@@ -647,32 +630,44 @@ void suggest_candidates(const CompletionContext& ctx, int target_arg_idx,
 
 std::vector<std::string> complete_local(const std::string& partial_line) {
     std::vector<std::string> out;
-    VecCommandArgs args = VecCommandArgs::from_line(partial_line);
-    const bool has_space = (partial_line.find_first_of(" \t") != std::string::npos);
+    size_t lead = 0;
+    while (lead < partial_line.size() &&
+           std::isspace(static_cast<unsigned char>(partial_line[lead]))) {
+        ++lead;
+    }
+    const std::string trimmed = partial_line.substr(lead);
+    VecCommandArgs args = VecCommandArgs::from_line(trimmed);
+    const bool has_space = (trimmed.find_first_of(" \t\r\n") != std::string::npos);
 
     if (!has_space) {
         std::string prefix = (args.argc() >= 1) ? args.argv(0) : "";
+        auto add_cmd = [&](const char* name) {
+            if (out.size() >= kMaxAutoCompleteResults) return;
+            for (const auto& existing : out) {
+                if (iequals(existing, name)) return;
+            }
+            out.emplace_back(name);
+        };
         for (auto* reg : pending_regs()) {
             if (!reg || !reg->name) continue;
             if (prefix.empty() || istarts_with(reg->name, prefix.c_str())) {
-                out.emplace_back(reg->name);
+                add_cmd(reg->name);
             }
         }
         if (!prefix.empty()) {
             for (auto* reg : pending_regs()) {
                 if (!reg || !reg->name) continue;
                 if (!istarts_with(reg->name, prefix.c_str()) && icontains(reg->name, prefix)) {
-                    out.emplace_back(reg->name);
+                    add_cmd(reg->name);
                 }
             }
         }
-        if (out.size() > kMaxAutoCompleteResults) out.resize(kMaxAutoCompleteResults);
         return out;
     }
 
     if (args.argc() < 1) return out;
     if (auto fn = find_completer_fn(args.argv(0))) {
-        fn(args, partial_line, out);
+        fn(args, trimmed, out);
     }
     return out;
 }
@@ -681,28 +676,34 @@ bool query_cs2_autocomplete(const std::string& partial_line, std::vector<std::st
     out_suggestions.clear();
     if (!g_icvar || !g_tier0_free || !g_tier0_utlstr_purge) return false;
 
-    // Build an ABI-identical S2CCommand on the stack (same fixed-growable layout as libpanoramauiclient.so)
-    S2CCommand cmd{};
+    size_t lead = 0;
+    while (lead < partial_line.size() &&
+           std::isspace(static_cast<unsigned char>(partial_line[lead]))) {
+        ++lead;
+    }
+    const std::string clipped = partial_line.substr(lead, 511);
+
+    // Build an ABI-identical cs2::CCommand on the stack (same fixed-growable layout as libpanoramauiclient.so)
+    cs2::CCommand cmd{};
     cmd.m_ArgSBuffer.m_pMemory = cmd.m_ArgSBuffer.m_pFixedMemory;
     cmd.m_ArgSBuffer.m_nAllocationCount = 512;
-    cmd.m_ArgSBuffer.m_nGrowSize = static_cast<int>(0x80000000u);
+    cmd.m_ArgSBuffer.m_nGrowSize = static_cast<int32_t>(0x80000000u);
     cmd.m_ArgSBuffer.m_Size = 512;
 
     cmd.m_ArgvBuffer.m_pMemory = cmd.m_ArgvBuffer.m_pFixedMemory;
     cmd.m_ArgvBuffer.m_nAllocationCount = 512;
-    cmd.m_ArgvBuffer.m_nGrowSize = static_cast<int>(0x80000000u);
+    cmd.m_ArgvBuffer.m_nGrowSize = static_cast<int32_t>(0x80000000u);
     cmd.m_ArgvBuffer.m_Size = 512;
 
     cmd.m_Args.m_pMemory = cmd.m_Args.m_pFixedMemory;
     cmd.m_Args.m_nAllocationCount = 64;
-    cmd.m_Args.m_nGrowSize = static_cast<int>(0x80000000u);
+    cmd.m_Args.m_nGrowSize = static_cast<int32_t>(0x80000000u);
     cmd.m_Args.m_Size = 0;
 
-    const size_t copy_len = std::min<size_t>(partial_line.size(), 511);
-    std::memcpy(cmd.m_ArgSBuffer.m_pFixedMemory, partial_line.data(), copy_len);
-    cmd.m_ArgSBuffer.m_pFixedMemory[copy_len] = '\0';
+    std::memcpy(cmd.m_ArgSBuffer.m_pFixedMemory, clipped.data(), clipped.size());
+    cmd.m_ArgSBuffer.m_pFixedMemory[clipped.size()] = '\0';
 
-    VecCommandArgs parsed = VecCommandArgs::from_line(partial_line);
+    VecCommandArgs parsed = VecCommandArgs::from_line(clipped);
     size_t argv_off = 0;
     for (int i = 0; i < parsed.argc() && i < 64; ++i) {
         const char* tok = parsed.argv(i);
@@ -710,13 +711,20 @@ bool query_cs2_autocomplete(const std::string& partial_line, std::vector<std::st
         if (argv_off + tlen + 1 > 512) break;
         std::memcpy(cmd.m_ArgvBuffer.m_pFixedMemory + argv_off, tok, tlen + 1);
         cmd.m_Args.m_pFixedMemory[cmd.m_Args.m_Size++] = cmd.m_ArgvBuffer.m_pFixedMemory + argv_off;
-        if (i == 0) cmd.m_nArgv0Size = static_cast<int>(tlen);
+        if (i == 0) {
+            size_t arg1_pos = tlen;
+            while (arg1_pos < clipped.size() &&
+                   std::isspace(static_cast<unsigned char>(clipped[arg1_pos]))) {
+                ++arg1_pos;
+            }
+            cmd.m_nArgv0Size = static_cast<int32_t>(arg1_pos < clipped.size() ? arg1_pos : tlen);
+        }
         argv_off += tlen + 1;
     }
 
-    S2UtlVectorStr raw_out{};
+    cs2::CUtlVectorStr raw_out{};
     void** vt = *reinterpret_cast<void***>(g_icvar);
-    auto fn_ac = reinterpret_cast<void (*)(void*, const S2CCommand*, S2UtlVectorStr*, bool*)>(
+    auto fn_ac = reinterpret_cast<void (*)(void*, const cs2::CCommand*, cs2::CUtlVectorStr*, bool*)>(
         vt[cs2::vidx::CCvar_AutoComplete]);
     fn_ac(g_icvar, &cmd, &raw_out, nullptr);
 
@@ -726,7 +734,7 @@ bool query_cs2_autocomplete(const std::string& partial_line, std::vector<std::st
         }
         g_tier0_utlstr_purge(&raw_out.m_pMemory[i]);
     }
-    if (raw_out.m_pMemory && raw_out.m_nGrowSize <= 0x3fffffff) {
+    if (raw_out.m_pMemory && !raw_out.is_external_memory()) {
         g_tier0_free(raw_out.m_pMemory);
     }
     return true;
@@ -737,12 +745,12 @@ int count_visible_cvar_commands(const char* prefix) {
     void** vt = *reinterpret_cast<void***>(g_icvar);
     auto fn_first = reinterpret_cast<uint64_t (*)(void*)>(vt[cs2::vidx::CCvar_FindFirstCommand]);
     auto fn_next = reinterpret_cast<uint64_t (*)(void*, uint64_t)>(vt[cs2::vidx::CCvar_FindNextCommand]);
-    auto fn_get = reinterpret_cast<S2CCmd* (*)(void*, uint64_t)>(vt[cs2::vidx::CCvar_GetCmd]);
+    auto fn_get = reinterpret_cast<cs2::ConCommandCreation* (*)(void*, uint64_t)>(vt[cs2::vidx::CCvar_GetCmd]);
     int count = 0;
     uint64_t it = fn_first(g_icvar);
     int safety = 0;
     while ((it & 0xFFFFu) != 0xFFFFu && safety++ < 16384) {
-        if (S2CCmd* cmd = fn_get(g_icvar, it)) {
+        if (cs2::ConCommandCreation* cmd = fn_get(g_icvar, it)) {
             const uint64_t flags = static_cast<uint64_t>(cmd->m_nFlags);
             if ((flags & (cs2::FCVAR_DEVELOPMENTONLY | cs2::FCVAR_HIDDEN)) == 0 &&
                 cmd->m_pszName && istarts_with(cmd->m_pszName, prefix)) {
@@ -815,11 +823,11 @@ void log_info(const char* fmt, ...) {
 cs2::ConVarData* find_convar(const char* name) {
     if (!g_icvar || !name) return nullptr;
     void** vt = *reinterpret_cast<void***>(g_icvar);
-    auto fn_find = reinterpret_cast<S2ConVarHandle (*)(void*, const char*, bool)>(
+    auto fn_find = reinterpret_cast<cs2::ConVarHandle (*)(void*, const char*, bool)>(
         vt[cs2::vidx::CCvar_FindConVar]);
     auto fn_get = reinterpret_cast<cs2::ConVarData* (*)(void*, size_t)>(
         vt[cs2::vidx::CCvar_GetCvar]);
-    S2ConVarHandle h = fn_find(g_icvar, name, false);
+    cs2::ConVarHandle h = fn_find(g_icvar, name, false);
     if (!h.is_valid()) return nullptr;
     return fn_get(g_icvar, h.value);
 }
@@ -827,11 +835,11 @@ cs2::ConVarData* find_convar(const char* name) {
 static void notify_convar_changed(const char* name, const cs2::CVValue_t& new_val, const cs2::CVValue_t& old_val) {
     if (!g_icvar || !name) return;
     void** vt = *reinterpret_cast<void***>(g_icvar);
-    auto fn_find = reinterpret_cast<S2ConVarHandle (*)(void*, const char*, bool)>(
+    auto fn_find = reinterpret_cast<cs2::ConVarHandle (*)(void*, const char*, bool)>(
         vt[cs2::vidx::CCvar_FindConVar]);
-    S2ConVarHandle h = fn_find(g_icvar, name, false);
+    cs2::ConVarHandle h = fn_find(g_icvar, name, false);
     if (!h.is_valid()) return;
-    auto fn_cb = reinterpret_cast<void (*)(void*, S2ConVarHandle, int, const cs2::CVValue_t*, const cs2::CVValue_t*, void*)>(
+    auto fn_cb = reinterpret_cast<void (*)(void*, cs2::ConVarHandle, int, const cs2::CVValue_t*, const cs2::CVValue_t*, void*)>(
         vt[cs2::vidx::CCvar_CallChangeCallback]);
     fn_cb(g_icvar, h, 0, &new_val, &old_val, nullptr);
 }
@@ -907,7 +915,9 @@ int unhide_all_cvars() {
     if (!g_icvar) return 0;
     void** vt = *reinterpret_cast<void***>(g_icvar);
     auto fn_get_cvar = reinterpret_cast<cs2::ConVarData* (*)(void*, size_t)>(vt[cs2::vidx::CCvar_GetCvar]);
-    auto fn_get_cmd = reinterpret_cast<S2CCmd* (*)(void*, size_t)>(vt[cs2::vidx::CCvar_GetCmd]);
+    auto fn_first_cmd = reinterpret_cast<uint64_t (*)(void*)>(vt[cs2::vidx::CCvar_FindFirstCommand]);
+    auto fn_next_cmd = reinterpret_cast<uint64_t (*)(void*, uint64_t)>(vt[cs2::vidx::CCvar_FindNextCommand]);
+    auto fn_get_cmd = reinterpret_cast<cs2::ConCommandCreation* (*)(void*, uint64_t)>(vt[cs2::vidx::CCvar_GetCmd]);
     int count = 0;
     const uint64_t mask = ~(cs2::FCVAR_HIDDEN | cs2::FCVAR_DEVELOPMENTONLY);
     for (size_t i = 0; i < 8192; ++i) {
@@ -917,12 +927,17 @@ int unhide_all_cvars() {
                 ++count;
             }
         }
-        if (auto* cmd = fn_get_cmd(g_icvar, i)) {
+    }
+    uint64_t it = fn_first_cmd(g_icvar);
+    int safety = 0;
+    while ((it & 0xFFFFu) != 0xFFFFu && safety++ < 16384) {
+        if (auto* cmd = fn_get_cmd(g_icvar, it)) {
             if (static_cast<uint64_t>(cmd->m_nFlags) & (cs2::FCVAR_HIDDEN | cs2::FCVAR_DEVELOPMENTONLY)) {
                 cmd->m_nFlags &= static_cast<int64_t>(mask);
                 ++count;
             }
         }
+        it = fn_next_cmd(g_icvar, it);
     }
     return count;
 }
@@ -931,7 +946,9 @@ int unlock_sv_cheats() {
     if (!g_icvar) return 0;
     void** vt = *reinterpret_cast<void***>(g_icvar);
     auto fn_get_cvar = reinterpret_cast<cs2::ConVarData* (*)(void*, size_t)>(vt[cs2::vidx::CCvar_GetCvar]);
-    auto fn_get_cmd = reinterpret_cast<S2CCmd* (*)(void*, size_t)>(vt[cs2::vidx::CCvar_GetCmd]);
+    auto fn_first_cmd = reinterpret_cast<uint64_t (*)(void*)>(vt[cs2::vidx::CCvar_FindFirstCommand]);
+    auto fn_next_cmd = reinterpret_cast<uint64_t (*)(void*, uint64_t)>(vt[cs2::vidx::CCvar_FindNextCommand]);
+    auto fn_get_cmd = reinterpret_cast<cs2::ConCommandCreation* (*)(void*, uint64_t)>(vt[cs2::vidx::CCvar_GetCmd]);
     int count = 0;
     for (size_t i = 0; i < 8192; ++i) {
         if (auto* cv = fn_get_cvar(g_icvar, i)) {
@@ -940,12 +957,17 @@ int unlock_sv_cheats() {
                 ++count;
             }
         }
-        if (auto* cmd = fn_get_cmd(g_icvar, i)) {
+    }
+    uint64_t it = fn_first_cmd(g_icvar);
+    int safety = 0;
+    while ((it & 0xFFFFu) != 0xFFFFu && safety++ < 16384) {
+        if (auto* cmd = fn_get_cmd(g_icvar, it)) {
             if (static_cast<uint64_t>(cmd->m_nFlags) & cs2::FCVAR_CHEAT) {
                 cmd->m_nFlags &= ~static_cast<int64_t>(cs2::FCVAR_CHEAT);
                 ++count;
             }
         }
+        it = fn_next_cmd(g_icvar, it);
     }
     return count;
 }
@@ -965,6 +987,26 @@ void set_test_sink(std::string* sink) {
     std::lock_guard<std::mutex> lk(g_log_mutex);
     g_test_sink = sink;
 }
+
+#ifdef HINAWW_UNIT_TEST
+void set_tier0_test_hooks(const Tier0AllocTestHooks* hooks) {
+    if (!hooks) {
+        g_tier0_alloc = nullptr;
+        g_tier0_realloc = nullptr;
+        g_tier0_free = nullptr;
+        g_tier0_utlstr_set = nullptr;
+        return;
+    }
+    g_tier0_alloc = hooks->alloc_fn;
+    g_tier0_realloc = hooks->realloc_fn;
+    g_tier0_free = hooks->free_fn;
+    g_tier0_utlstr_set = hooks->utlstr_set_fn;
+}
+
+void push_s2_suggestions_for_test(cs2::CUtlVectorStr* out, const std::vector<std::string>& items) {
+    push_s2_suggestions(out, items);
+}
+#endif
 
 } // namespace console
 } // namespace hinaww

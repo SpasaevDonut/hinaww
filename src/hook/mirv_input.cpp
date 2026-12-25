@@ -844,13 +844,18 @@ void MirvInput::mem_store(const std::string& name, const CameraState& cam) {
     s.origin[0] = cam.x; s.origin[1] = cam.y; s.origin[2] = cam.z;
     s.angles[0] = cam.pitch; s.angles[1] = cam.yaw; s.angles[2] = cam.roll;
     s.fov = cam.fov;
+    std::lock_guard<std::mutex> lk(mem_mutex_);
     mem_[name] = s;
 }
 
 bool MirvInput::mem_use(const std::string& name, bool use_origin, bool use_angles, bool use_fov) {
-    auto it = mem_.find(name);
-    if (it == mem_.end()) return false;
-    const SavedState& s = it->second;
+    SavedState s{};
+    {
+        std::lock_guard<std::mutex> lk(mem_mutex_);
+        auto it = mem_.find(name);
+        if (it == mem_.end()) return false;
+        s = it->second;
+    }
     if (use_origin) { set_tx(s.origin[0]); set_ty(s.origin[1]); set_tz(s.origin[2]); }
     if (use_angles) { set_rx(s.angles[0]); set_ry(s.angles[1]); set_rz(s.angles[2]); }
     if (use_fov) { set_fov(s.fov); }
@@ -858,12 +863,18 @@ bool MirvInput::mem_use(const std::string& name, bool use_origin, bool use_angle
 }
 
 bool MirvInput::mem_remove(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mem_mutex_);
     return mem_.erase(name) > 0;
 }
 
 void MirvInput::mem_print() const {
+    std::map<std::string, SavedState> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(mem_mutex_);
+        snapshot = mem_;
+    }
     console::message("name: x y z | xRoll yPitch zYaw | fov\n");
-    for (const auto& kv : mem_) {
+    for (const auto& kv : snapshot) {
         const SavedState& s = kv.second;
         console::message("%s: %f %f %f | %f %f %f | %f\n",
                          kv.first.c_str(),
@@ -874,13 +885,18 @@ void MirvInput::mem_print() const {
 }
 
 bool MirvInput::mem_save(const std::string& path) const {
+    std::map<std::string, SavedState> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(mem_mutex_);
+        snapshot = mem_;
+    }
     XmlNode root;
     root.tag = "mirvInput";
     XmlNode states;
     states.tag = "states";
     char buf[64];
     auto fmt = [&](double v) { std::snprintf(buf, sizeof(buf), "%f", v); return std::string(buf); };
-    for (const auto& kv : mem_) {
+    for (const auto& kv : snapshot) {
         XmlNode n;
         n.tag = "s";
         n.attrs.emplace_back("name", kv.first);
@@ -912,6 +928,7 @@ bool MirvInput::mem_load(const std::string& path) {
     if (!xml_parse(oss.str(), root) || root.tag != "mirvInput") return false;
     const XmlNode* states = root.find_child("states");
     if (!states) return false;
+    std::lock_guard<std::mutex> lk(mem_mutex_);
     for (const auto& n : states->children) {
         if (n.tag != "s") continue;
         auto* name = n.find_attr("name");
@@ -930,6 +947,7 @@ bool MirvInput::mem_load(const std::string& path) {
 }
 
 std::vector<std::string> MirvInput::mem_list_names() const {
+    std::lock_guard<std::mutex> lk(mem_mutex_);
     std::vector<std::string> names;
     names.reserve(mem_.size());
     for (const auto& kv : mem_) {
@@ -1082,7 +1100,15 @@ HINAWW_CON_COMMAND_COMPLETER(mirv_input) {
         if (ctx.active_arg == 3 && (iequals(cmd2, "use") || iequals(cmd2, "remove"))) {
             console::suggest_candidates(ctx, 3, g_mirv_input.mem_list_names(), out_suggestions);
         } else if (ctx.active_arg >= 4 && ctx.active_arg <= 6 && iequals(cmd2, "use")) {
-            console::suggest_candidates(ctx, ctx.active_arg, {"origin", "angles", "fov"}, out_suggestions);
+            std::vector<std::string> remaining;
+            for (const char* flag : {"origin", "angles", "fov"}) {
+                bool used = false;
+                for (int i = 4; i < ctx.active_arg && i < args.argc(); ++i) {
+                    if (iequals(args.argv(i), flag)) { used = true; break; }
+                }
+                if (!used) remaining.emplace_back(flag);
+            }
+            console::suggest_candidates(ctx, ctx.active_arg, remaining, out_suggestions);
         }
     }
 }

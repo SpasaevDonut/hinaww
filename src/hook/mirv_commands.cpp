@@ -798,7 +798,11 @@ HINAWW_CON_COMMAND_COMPLETER(mirv_deathmsg) {
     }
     const char* cmd1 = args.argv(1);
     if (iequals(cmd1, "filter")) {
-        console::suggest_candidates(ctx, 2, {"add", "remove", "clear", "print"}, out_suggestions);
+        if (ctx.active_arg == 2) {
+            console::suggest_candidates(ctx, 2, {"add", "remove", "clear", "print"}, out_suggestions);
+        } else if (ctx.active_arg >= 3 && iequals(args.argv(2), "add")) {
+            console::suggest_candidates(ctx, ctx.active_arg, {"block=1"}, out_suggestions);
+        }
     } else if (iequals(cmd1, "lifetime") || iequals(cmd1, "lifetimeMod") || iequals(cmd1, "localPlayer")) {
         console::suggest_candidates(ctx, 2, {"default"}, out_suggestions);
     } else if (iequals(cmd1, "debug")) {

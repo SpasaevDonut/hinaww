@@ -79,6 +79,7 @@ std::atomic<bool> g_particles_hooks_installed{false};
 std::atomic<bool> g_fs_hooked{false};
 std::atomic<bool> g_steam_storage_hooked{false};
 
+std::mutex g_cvar_mutex;
 void* g_tier0_handle = nullptr;
 void* g_engine2_handle = nullptr;
 void* g_filesystem_iface = nullptr;
@@ -758,13 +759,18 @@ void install_view_render_hook() {
 // Tier0 / CCvar attachment helper
 // ---------------------------------------------------------------------------
 void try_attach_cvar(void* icvar_ptr) {
-    if (!icvar_ptr || g_cvar_attached.exchange(true)) return;
+    std::lock_guard<std::mutex> lk(g_cvar_mutex);
     if (!g_tier0_handle && g_real_dlopen) {
         g_tier0_handle = g_real_dlopen("libtier0.so", RTLD_NOLOAD | RTLD_NOW);
     }
-    console::attach_tier0(g_tier0_handle, icvar_ptr);
-    if (!g_commands_registered.exchange(true)) {
-        console::register_all_commands();
+    if (g_tier0_handle || icvar_ptr) {
+        console::attach_tier0(g_tier0_handle, icvar_ptr);
+    }
+    if (icvar_ptr) {
+        g_cvar_attached.store(true, std::memory_order_release);
+        if (!g_commands_registered.exchange(true)) {
+            console::register_all_commands();
+        }
     }
 }
 
@@ -790,21 +796,31 @@ void probe_engine_interfaces() {
 }
 
 void probe_tier0_cvar() {
-    if (g_cvar_attached.load()) return;
-    if (!g_tier0_handle && g_real_dlopen) {
-        g_tier0_handle = g_real_dlopen("libtier0.so", RTLD_NOLOAD | RTLD_NOW);
+    void* tier0_h = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_cvar_mutex);
+        if (!g_tier0_handle && g_real_dlopen) {
+            g_tier0_handle = g_real_dlopen("libtier0.so", RTLD_NOLOAD | RTLD_NOW);
+        }
+        tier0_h = g_tier0_handle;
     }
-    if (!g_tier0_handle || !g_real_dlsym) return;
+    if (!tier0_h || !g_real_dlsym) return;
+    if (g_cvar_attached.load(std::memory_order_acquire)) {
+        // Ensure tier0 symbols (Msg / MemAlloc / CUtlString) are attached even if
+        // VEngineCvar007 arrived before libtier0.so handle was captured.
+        try_attach_cvar(nullptr);
+        return;
+    }
 
     // 1. Check exported global g_pCVar pointer
-    if (void** pp = reinterpret_cast<void**>(g_real_dlsym(g_tier0_handle, "g_pCVar"))) {
+    if (void** pp = reinterpret_cast<void**>(g_real_dlsym(tier0_h, "g_pCVar"))) {
         if (*pp) {
             try_attach_cvar(*pp);
             return;
         }
     }
     // 2. Try CreateInterface("VEngineCvar007", nullptr)
-    if (auto ci = reinterpret_cast<cs2::CreateInterfaceFn>(g_real_dlsym(g_tier0_handle, "CreateInterface"))) {
+    if (auto ci = reinterpret_cast<cs2::CreateInterfaceFn>(g_real_dlsym(tier0_h, "CreateInterface"))) {
         if (void* ptr = ci("VEngineCvar007", nullptr)) {
             try_attach_cvar(ptr);
         }
@@ -890,7 +906,10 @@ void on_module_loaded(const char* filename, void* handle) {
     std::lock_guard<std::mutex> lk(g_mod_mutex);
 
     if (base == "libtier0.so") {
-        g_tier0_handle = handle;
+        {
+            std::lock_guard<std::mutex> cvar_lk(g_cvar_mutex);
+            g_tier0_handle = handle;
+        }
         if (!g_addrs.resolved_tier0) resolve_loaded_module("libtier0.so");
         probe_tier0_cvar();
     } else if (base == "libfilesystem_stdio.so") {

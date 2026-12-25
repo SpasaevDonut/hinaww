@@ -3,6 +3,7 @@
 #include "hook/mirv_time.h"
 #include "common/string_tools.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -303,10 +304,10 @@ HINAWW_CON_COMMAND(mirv_campath, "Camera path creation, editing, saving, loading
                         if (iequals(arg3, "abs") && argc >= 5) {
                             g_campath.set_start(std::atof(args.argv(4)) - g_campath.offset_get(), false);
                             return;
-                        } else if (starts_with(arg3, "delta+") && argc == 4) {
+                        } else if (istarts_with(arg3, "delta+") && argc == 4) {
                             g_campath.set_start(std::atof(arg3 + 6), true);
                             return;
-                        } else if (starts_with(arg3, "delta-") && argc == 4) {
+                        } else if (istarts_with(arg3, "delta-") && argc == 4) {
                             g_campath.set_start(-std::atof(arg3 + 6), true);
                             return;
                         }
@@ -482,10 +483,10 @@ HINAWW_CON_COMMAND(mirv_campath, "Camera path creation, editing, saving, loading
                     } else if (iequals(a, "current")) {
                         is_id = false;
                         time_val = current_time() - g_campath.offset_get();
-                    } else if (starts_with(a, "current+")) {
+                    } else if (istarts_with(a, "current+")) {
                         is_id = false;
                         time_val = current_time() - g_campath.offset_get() + std::atof(a + 8);
-                    } else if (starts_with(a, "current-")) {
+                    } else if (istarts_with(a, "current-")) {
                         is_id = false;
                         time_val = current_time() - g_campath.offset_get() - std::atof(a + 8);
                     } else {
@@ -539,7 +540,7 @@ HINAWW_CON_COMMAND(mirv_campath, "Camera path creation, editing, saving, loading
                     g_campath.offset_set(0.0);
                     return;
                 }
-                if (starts_with(arg2, "current#")) {
+                if (istarts_with(arg2, "current#")) {
                     std::string s(arg2 + 8);
                     double extra = 0.0;
                     size_t p = s.find('+');
@@ -562,7 +563,7 @@ HINAWW_CON_COMMAND(mirv_campath, "Camera path creation, editing, saving, loading
                     console::warning("AFXERROR: Keyframe %i was not found.\n", kf);
                     return;
                 }
-                if (starts_with(arg2, "current")) {
+                if (istarts_with(arg2, "current")) {
                     std::string s(arg2 + 7);
                     double extra = 0.0;
                     size_t p = s.find('+');
@@ -620,6 +621,12 @@ HINAWW_CON_COMMAND_COMPLETER(mirv_campath) {
     const char* cmd1 = args.argv(1);
     if (iequals(cmd1, "enabled") || iequals(cmd1, "enable") || iequals(cmd1, "hold")) {
         console::suggest_candidates(ctx, 2, {"0", "1"}, out_suggestions);
+    } else if (iequals(cmd1, "remove")) {
+        const size_t n = std::min<size_t>(g_campath.size(), 32);
+        std::vector<std::string> ids;
+        ids.reserve(n);
+        for (size_t i = 0; i < n; ++i) ids.push_back(std::to_string(i));
+        console::suggest_candidates(ctx, 2, ids, out_suggestions);
     } else if (iequals(cmd1, "draw")) {
         if (ctx.active_arg == 2) {
             console::suggest_candidates(ctx, 2, {"enabled", "keyAxis", "keyCam", "keyIndex"}, out_suggestions);
@@ -642,9 +649,19 @@ HINAWW_CON_COMMAND_COMPLETER(mirv_campath) {
                 console::suggest_candidates(ctx, 3, {"abs", "delta+", "delta-"}, out_suggestions);
             } else if (iequals(cmd2, "position") || iequals(cmd2, "angles") || iequals(cmd2, "fov")) {
                 console::suggest_candidates(ctx, 3, {"current"}, out_suggestions);
+            } else if (iequals(cmd2, "anchor")) {
+                const size_t n = std::min<size_t>(g_campath.size(), 32);
+                std::vector<std::string> ids;
+                ids.reserve(n);
+                for (size_t i = 0; i < n; ++i) ids.push_back("#" + std::to_string(i));
+                console::suggest_candidates(ctx, 3, ids, out_suggestions);
             } else if (iequals(cmd2, "interp")) {
                 console::suggest_candidates(ctx, 3, {"position", "rotation", "fov"}, out_suggestions);
             }
+            return;
+        }
+        if (ctx.active_arg == 4 && iequals(cmd2, "anchor") && starts_with(args.argv(3), "#")) {
+            console::suggest_candidates(ctx, 4, {"current"}, out_suggestions);
             return;
         }
         if (ctx.active_arg == 4 && iequals(cmd2, "interp")) {
@@ -658,8 +675,13 @@ HINAWW_CON_COMMAND_COMPLETER(mirv_campath) {
     } else if (iequals(cmd1, "select")) {
         if (ctx.active_arg == 2) {
             console::suggest_candidates(ctx, 2, {"all", "none", "invert", "add", "current"}, out_suggestions);
-        } else if (ctx.active_arg == 3 && iequals(args.argv(2), "add")) {
-            console::suggest_candidates(ctx, 3, {"current"}, out_suggestions);
+        } else if (ctx.active_arg == 3) {
+            const char* cmd2 = args.argv(2);
+            if (!iequals(cmd2, "all") && !iequals(cmd2, "none") && !iequals(cmd2, "invert")) {
+                console::suggest_candidates(ctx, 3, {"current"}, out_suggestions);
+            }
+        } else if (ctx.active_arg == 4 && iequals(args.argv(2), "add")) {
+            console::suggest_candidates(ctx, 4, {"current"}, out_suggestions);
         }
     } else if (iequals(cmd1, "offset")) {
         console::suggest_candidates(ctx, 2, {"none", "current"}, out_suggestions);

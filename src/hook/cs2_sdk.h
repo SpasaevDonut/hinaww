@@ -46,16 +46,62 @@ inline constexpr uint64_t FCVAR_HIDDEN = (1ull << 4);
 inline constexpr uint64_t FCVAR_CHEAT = (1ull << 14);
 inline constexpr uint64_t FCVAR_CLIENTDLL = (1ull << 3);
 
-struct CCommand {
-    int m_nArgv0Size = 0;
-    uint8_t m_ArgSBuffer[512] = {};
-    uint8_t m_ArgvBuffer[512] = {};
-    const char** m_ppArgv = nullptr;
-    int m_nArgc = 0;
-    int m_nMaxArgv = 0;
+// Exact Source 2 CS2 ABI containers & ConCommand structures
+// Verified directly against native Linux libtier0.so & libpanoramauiclient.so
+template <typename T, size_t MAX_SIZE>
+struct UtlVectorFixedGrowable {
+    int32_t m_Size = 0;
+    int32_t m_Pad = 0;
+    T* m_pMemory = nullptr;
+    int32_t m_nAllocationCount = 0;
+    int32_t m_nGrowSize = 0;
+    T m_pFixedMemory[MAX_SIZE] = {};
+
+    int count() const { return m_Size; }
+    const T* base() const { return m_pMemory; }
 };
 
-// CS2 Source 2 CCommand actual ABI layout (matches advancedfx-prop icvar.h / convar.h)
+struct CCommand {
+    int32_t m_nArgv0Size = 0;
+    int32_t m_Pad = 0;
+    UtlVectorFixedGrowable<char, 512> m_ArgSBuffer;
+    UtlVectorFixedGrowable<char, 512> m_ArgvBuffer;
+    UtlVectorFixedGrowable<char*, 64> m_Args;
+};
+static_assert(offsetof(CCommand, m_ArgSBuffer) == 0x08, "CCommand::m_ArgSBuffer must be at +0x08");
+static_assert(offsetof(CCommand, m_ArgvBuffer) == 0x220, "CCommand::m_ArgvBuffer must be at +0x220");
+static_assert(offsetof(CCommand, m_Args) == 0x438, "CCommand::m_Args must be at +0x438");
+
+struct CUtlString {
+    char* m_pString = nullptr;
+};
+static_assert(sizeof(CUtlString) == 8, "CUtlString must be 8 bytes");
+
+struct CUtlVectorStr {
+    int32_t m_Size = 0;
+    int32_t m_Pad = 0;
+    CUtlString* m_pMemory = nullptr;
+    int32_t m_nAllocationCount = 0;
+    int32_t m_nGrowSize = 0;
+
+    // Source 2 CUtlMemory packs ownership flags into the top 2 bits of m_nGrowSize:
+    //   0x00000000..0x3FFFFFFF: normal heap-owned buffer (safe to realloc/free)
+    //   0x80000000 (bit 31 only): fixed-growable inline buffer (must alloc+copy on grow, never realloc/free)
+    //   bit 30 set (0x40000000, -1, -2): external non-growable / read-only buffer (never grow or free)
+    bool is_external_memory() const {
+        return static_cast<uint32_t>(m_nGrowSize) > 0x3fffffffu;
+    }
+    bool is_fixed_growable() const {
+        return (static_cast<uint32_t>(m_nGrowSize) & 0xC0000000u) == 0x80000000u;
+    }
+    bool is_non_growable_external() const {
+        return (static_cast<uint32_t>(m_nGrowSize) & 0x40000000u) != 0;
+    }
+};
+static_assert(sizeof(CUtlVectorStr) == 24, "CUtlVectorStr must be 24 bytes");
+static_assert(offsetof(CUtlVectorStr, m_pMemory) == 0x08, "CUtlVectorStr::m_pMemory must be at +0x08");
+static_assert(offsetof(CUtlVectorStr, m_nGrowSize) == 0x14, "CUtlVectorStr::m_nGrowSize must be at +0x14");
+
 struct CCommandContext {
     int m_nTarget = 0;
     int m_nPlayerSlot = -1;
@@ -63,6 +109,17 @@ struct CCommandContext {
 
 struct CUtlStringToken {
     uint32_t m_nHashCode = 0;
+};
+
+struct ConVarHandle {
+    uint32_t value = 0xFFFFFFFFu;
+    uint32_t pad = 0;
+    bool is_valid() const { return value != 0xFFFFFFFFu; }
+};
+
+struct CvarIterator {
+    size_t index = static_cast<uint16_t>(-1);
+    bool is_valid() const { return index != static_cast<uint16_t>(-1); }
 };
 
 struct ConCommandRef {
@@ -77,16 +134,36 @@ struct ConVarRef {
     bool is_valid() const { return m_nIndex != 0xFFFF; }
 };
 
-// Matches Source 2 CCommand_t (CUtlVector of tokens + raw strings)
-struct S2Command {
-    int m_nArgv0Size;
-    // CUtlVectorMemory / inline buffer in CS2; we read via ArgC()/ArgV() layout below:
-    // Actually CS2 CCommand has:
-    //   int m_nArgv0Size (0x00)
-    //   CUtlVectorFixedGrowable<char, 512> m_ArgSBuffer
-    //   ...
-    // To stay 100% ABI-safe, let's match advancedfx-prop's exact S2 CCommand layout!
+// Source 2 CCvar callback interfaces — intentionally NO virtual destructor
+// because Source 2 ABI expects the callback method at vtable slot 0.
+class ICommandCallback {
+public:
+    virtual void CommandCallback(void* ctx, CCommand* args) = 0;
 };
+
+class ICommandCompletionCallback {
+public:
+    // Returning int (total count in `out`) is ABI-compatible on x86-64 even if a caller
+    // treats the slot as void (RAX is caller-saved), and also satisfies callers reading EAX.
+    virtual int CommandCompletionCallback(const CCommand* partial, CUtlVectorStr* out) = 0;
+};
+
+struct ConCommandCreation {
+    const char* m_pszName = nullptr;                            // +0x00
+    const char* m_pszHelpString = nullptr;                      // +0x08
+    int64_t m_nFlags = 0;                                       // +0x10
+    ICommandCallback* m_pCommandCallback = nullptr;             // +0x18
+    // +0x20: byte 0 = is_interface (1), byte 1 = has_command_callback (1)
+    size_t m_CommandCallbackFlags = 0x0101;                     // +0x20
+    ICommandCompletionCallback* m_pCompletionCallback = nullptr;// +0x28
+    // +0x30: 0 = no completion / raw fn ptr, 1 = ICommandCompletionCallback* interface
+    size_t m_CompletionCallbackFlags = 0;                       // +0x30
+    CvarIterator m_NextCommand;                                 // +0x38
+};
+static_assert(offsetof(ConCommandCreation, m_pCommandCallback) == 0x18, "ConCommandCreation::m_pCommandCallback must be at +0x18");
+static_assert(offsetof(ConCommandCreation, m_pCompletionCallback) == 0x28, "ConCommandCreation::m_pCompletionCallback must be at +0x28");
+static_assert(offsetof(ConCommandCreation, m_CompletionCallbackFlags) == 0x30, "ConCommandCreation::m_CompletionCallbackFlags must be at +0x30");
+static_assert(sizeof(ConCommandCreation) == 0x40, "ConCommandCreation must be 64 bytes");
 
 // Exact CS2 ConVar value union
 union CVValue_t {
@@ -142,29 +219,9 @@ struct ConVarData {
 static_assert(offsetof(ConVarData, m_Value) == 0x58, "ConVarData::m_Value must be at +0x58");
 
 // ---------------------------------------------------------------------------
-// CGlobalVarsBase (passed to CSource2Client::SetGlobals, vtable[11])
+// S2GlobalVars (passed to CSource2Client::SetGlobals, vtable[11])
+// Exact verified CS2 CGlobalVarsBase layout matching advancedfx/AfxHookSource2
 // ---------------------------------------------------------------------------
-struct CGlobalVarsBase {
-    float realtime;
-    int32_t framecount;
-    float absoluteframetime;
-    float absoluteframestarttimestddev;
-    int32_t maxClients;
-    float interval_per_tick; // Wait: verify exact CS2 field order!
-    // In CS2 Source 2 CGlobalVarsBase:
-    //   +0x00 float realtime
-    //   +0x04 int32 framecount
-    //   +0x08 float absoluteframetime
-    //   +0x0c float absoluteframestarttimestddev
-    //   +0x10 int32 maxClients
-    //   +0x14 float tick_interval_or_pad (unused / pad)
-    //   +0x18..+0x2f ...
-    //   +0x30 float curtime (verified in AfxHookSource2 Globals.h!)
-    //   +0x34 float frametime
-    // Let's keep raw byte accessors matching AfxHookSource2 Globals.h!
-};
-
-// Exact verified CS2 CGlobalVarsBase layout from advancedfx/AfxHookSource2/Globals.h
 struct S2GlobalVars {
     float realtime;                       // 0x00
     int32_t framecount;                   // 0x04

@@ -329,8 +329,190 @@ void test_mirv_streams_commands_and_presets() {
         auto s_edit_af = console::complete_local("mirv_streams edit main actionFilter addEx ");
         CHECK(has(s_edit_af, "mirv_streams edit main actionFilter addEx action=noDraw"), "actionFilter addEx suggests action=noDraw");
 
+        auto s_edit_af2 = console::complete_local("mirv_streams edit main actionFilter addEx action=noDraw ");
+        CHECK(!has(s_edit_af2, "mirv_streams edit main actionFilter addEx action=noDraw action=draw"),
+              "actionFilter addEx omits action= after action= is already given");
+        CHECK(has(s_edit_af2, "mirv_streams edit main actionFilter addEx action=noDraw scope=pass"),
+              "actionFilter addEx still suggests scope=pass");
+
+        // Leading whitespace, quoted spaced names, unclosed quotes, and empty quotes
+        auto lead_top = console::complete_local("  mirv_");
+        CHECK(has(lead_top, "mirv_streams"), "leading whitespace still completes top-level mirv_streams");
+        auto lead_sub = console::complete_local("  mirv_streams ");
+        CHECK(has(lead_sub, "mirv_streams edit"), "leading whitespace completes mirv_streams subcommands");
+
+        CHECK(console::dispatch_local("mirv_streams add normal \"my stream\""), "add spaced stream");
+        auto q_unclosed = console::complete_local("mirv_streams edit \"my ");
+        CHECK(has(q_unclosed, "mirv_streams edit \"my stream\""),
+              "unclosed quote with trailing space stays on stream name argument");
+        auto q_closed_sp = console::complete_local("mirv_streams edit \"my stream\" ");
+        CHECK(has(q_closed_sp, "mirv_streams edit \"my stream\" depthVal"),
+              "closed quote followed by space advances to stream option argument");
+        auto q_empty = console::complete_local("mirv_streams edit \"\" ");
+        CHECK(has(q_empty, "mirv_streams edit \"\" record"),
+              "empty quoted argument is preserved as \"\" in cmd_prefix");
+        CHECK(console::dispatch_local("mirv_streams remove \"my stream\""), "remove spaced stream");
+
+        // Protected vs custom settings remove & settings edit option validation
+        auto s_rem_none = console::complete_local("mirv_streams settings remove ");
+        CHECK(!has(s_rem_none, "mirv_streams settings remove afxFfmpeg"),
+              "settings remove never suggests protected built-in presets");
+        CHECK(console::dispatch_local("mirv_streams settings add sampler mySampler"), "add custom sampler setting");
+        auto s_rem_custom = console::complete_local("mirv_streams settings remove ");
+        CHECK(has(s_rem_custom, "mirv_streams settings remove mySampler"),
+              "settings remove suggests non-protected custom setting");
+        auto s_bad_opt = console::complete_local("mirv_streams settings edit afxFfmpeg format ");
+        CHECK(s_bad_opt.empty(), "settings edit does not suggest format values for ffmpeg presets");
+        auto s_good_opt = console::complete_local("mirv_streams settings edit afxClassic format ");
+        CHECK(has(s_good_opt, "mirv_streams settings edit afxClassic format tga"),
+              "settings edit suggests format values for afxClassic");
+        CHECK(console::dispatch_local("mirv_streams settings remove mySampler"), "cleanup custom sampler setting");
+
         auto cp_interp = console::complete_local("mirv_campath edit interp rotation ");
         CHECK(has(cp_interp, "mirv_campath edit interp rotation sCubic"), "mirv_campath edit interp rotation suggests sCubic");
+
+        // Campath dynamic keyframe index / anchor / select completion
+        g_campath.clear();
+        g_campath.add(1.0, CamPathValue(0, 0, 0, 0, 0, 0, 90));
+        g_campath.add(2.0, CamPathValue(10, 0, 0, 0, 0, 0, 90));
+        auto cp_rm = console::complete_local("mirv_campath remove ");
+        CHECK(has(cp_rm, "mirv_campath remove 0") && has(cp_rm, "mirv_campath remove 1"),
+              "mirv_campath remove suggests valid keyframe indices");
+        auto cp_anc = console::complete_local("mirv_campath edit anchor ");
+        CHECK(has(cp_anc, "mirv_campath edit anchor #0") && has(cp_anc, "mirv_campath edit anchor #1"),
+              "mirv_campath edit anchor suggests #id");
+        auto cp_anc_dst = console::complete_local("mirv_campath edit anchor #0 ");
+        CHECK(has(cp_anc_dst, "mirv_campath edit anchor #0 current"),
+              "mirv_campath edit anchor #0 suggests current");
+        auto cp_sel2 = console::complete_local("mirv_campath select current ");
+        CHECK(has(cp_sel2, "mirv_campath select current current"),
+              "mirv_campath select suggests second current endpoint");
+        g_campath.clear();
+
+        auto camio_sub = console::complete_local("mirv_camio export ");
+        CHECK(has(camio_sub, "mirv_camio export start") && has(camio_sub, "mirv_camio export end"),
+              "mirv_camio export suggests start/end");
+        auto fov_sc = console::complete_local("mirv_fov_scaling ");
+        CHECK(has(fov_sc, "mirv_fov_scaling alienSwarm"), "mirv_fov_scaling suggests alienSwarm");
+        auto tm_mode = console::complete_local("mirv_time mode ");
+        CHECK(has(tm_mode, "mirv_time mode resumePaused"), "mirv_time mode suggests resumePaused");
+    }
+
+    // Verify Source 2 CUtlVectorStr ABI growth, fixed-growable transition, external clamp, and signedness flags
+    {
+        struct MockTier0State {
+            int alloc_calls = 0;
+            int realloc_calls = 0;
+            int free_calls = 0;
+            bool realloc_on_inline = false;
+            void* inline_ptr = nullptr;
+        };
+        static MockTier0State s_mock;
+        s_mock = MockTier0State{};
+
+        console::Tier0AllocTestHooks hooks{};
+        hooks.alloc_fn = [](size_t sz) -> void* {
+            ++s_mock.alloc_calls;
+            return std::malloc(sz);
+        };
+        hooks.realloc_fn = [](void* p, size_t sz) -> void* {
+            ++s_mock.realloc_calls;
+            if (p == s_mock.inline_ptr) s_mock.realloc_on_inline = true;
+            return std::realloc(p, sz);
+        };
+        hooks.free_fn = [](void* p) {
+            ++s_mock.free_calls;
+            std::free(p);
+        };
+        hooks.utlstr_set_fn = [](cs2::CUtlString* s, const char* txt) {
+            if (s->m_pString) std::free(s->m_pString);
+            s->m_pString = txt ? strdup(txt) : nullptr;
+        };
+        console::set_tier0_test_hooks(&hooks);
+
+        auto free_vec = [](cs2::CUtlVectorStr& v) {
+            for (int32_t i = 0; i < v.m_Size && v.m_pMemory; ++i) {
+                std::free(v.m_pMemory[i].m_pString);
+                v.m_pMemory[i].m_pString = nullptr;
+            }
+            if (v.m_pMemory && !v.is_external_memory()) {
+                std::free(v.m_pMemory);
+                v.m_pMemory = nullptr;
+            }
+        };
+
+        // 1. Flag classification (must handle 0x80000000 and -1 as external, NOT heap!)
+        cs2::CUtlVectorStr flag_v{};
+        flag_v.m_nGrowSize = 0;
+        CHECK(!flag_v.is_external_memory(), "m_nGrowSize=0 is heap-owned");
+        flag_v.m_nGrowSize = static_cast<int32_t>(0x80000000u);
+        CHECK(flag_v.is_external_memory() && flag_v.is_fixed_growable() && !flag_v.is_non_growable_external(),
+              "m_nGrowSize=0x80000000 is external fixed-growable");
+        flag_v.m_nGrowSize = -1;
+        CHECK(flag_v.is_external_memory() && flag_v.is_non_growable_external(),
+              "m_nGrowSize=-1 is non-growable external");
+        flag_v.m_nGrowSize = 0x40000000;
+        CHECK(flag_v.is_external_memory() && flag_v.is_non_growable_external(),
+              "m_nGrowSize=0x40000000 is non-growable external");
+
+        // 2. Normal empty heap vector growth + 64-item cap
+        cs2::CUtlVectorStr heap_v{};
+        std::vector<std::string> many;
+        for (int i = 0; i < 80; ++i) many.push_back("opt_" + std::to_string(i));
+        console::push_s2_suggestions_for_test(&heap_v, many);
+        CHECK(heap_v.m_Size == 64, "push_s2_suggestions caps at 64 entries");
+        CHECK(heap_v.m_pMemory != nullptr && std::strcmp(heap_v.m_pMemory[0].m_pString, "opt_0") == 0 &&
+              std::strcmp(heap_v.m_pMemory[63].m_pString, "opt_63") == 0,
+              "heap vector populated accurately");
+        free_vec(heap_v);
+
+        // 3. CUtlVectorFixedGrowable inline stack buffer overflowing to heap (NEVER reallocs inline!)
+        cs2::CUtlString inline_buf[2]{};
+        inline_buf[0].m_pString = strdup("preexisting");
+        s_mock.inline_ptr = inline_buf;
+        s_mock.realloc_calls = 0;
+        s_mock.realloc_on_inline = false;
+
+        cs2::CUtlVectorStr fixed_v{};
+        fixed_v.m_Size = 1;
+        fixed_v.m_pMemory = inline_buf;
+        fixed_v.m_nAllocationCount = 2;
+        fixed_v.m_nGrowSize = static_cast<int32_t>(0x80000000u);
+        console::push_s2_suggestions_for_test(&fixed_v, {"a", "b", "c", "d"});
+        CHECK(!s_mock.realloc_on_inline && s_mock.realloc_calls == 0,
+              "fixed-growable transition allocates fresh heap memory instead of reallocating inline buffer");
+        CHECK(!fixed_v.is_external_memory(), "fixed-growable clears external bit after transitioning to heap");
+        CHECK(fixed_v.m_pMemory != inline_buf && fixed_v.m_Size == 5,
+              "fixed-growable preserves existing item and appends new items");
+        CHECK(std::strcmp(fixed_v.m_pMemory[0].m_pString, "preexisting") == 0 &&
+              std::strcmp(fixed_v.m_pMemory[4].m_pString, "d") == 0,
+              "fixed-growable contents intact after heap migration");
+        free_vec(fixed_v);
+
+        // 4. External non-growable buffer (-1): clamps at capacity without alloc/realloc
+        cs2::CUtlString ext_buf[2]{};
+        s_mock.alloc_calls = 0;
+        s_mock.realloc_calls = 0;
+        cs2::CUtlVectorStr ext_v{};
+        ext_v.m_Size = 0;
+        ext_v.m_pMemory = ext_buf;
+        ext_v.m_nAllocationCount = 2;
+        ext_v.m_nGrowSize = -1;
+        console::push_s2_suggestions_for_test(&ext_v, {"x", "y", "z"});
+        CHECK(s_mock.alloc_calls == 0 && s_mock.realloc_calls == 0,
+              "non-growable external buffer never calls alloc/realloc");
+        CHECK(ext_v.m_Size == 2 && std::strcmp(ext_buf[0].m_pString, "x") == 0 &&
+              std::strcmp(ext_buf[1].m_pString, "y") == 0,
+              "non-growable external buffer clamps safely at capacity");
+        free_vec(ext_v);
+
+        // 5. Negative m_Size defensive guard
+        cs2::CUtlVectorStr neg_v{};
+        neg_v.m_Size = -3;
+        console::push_s2_suggestions_for_test(&neg_v, {"bad"});
+        CHECK(neg_v.m_Size == -3 && neg_v.m_pMemory == nullptr, "negative m_Size safely ignored");
+
+        console::set_tier0_test_hooks(nullptr);
     }
 
     // Verify SceneSystem shadow atlas console spam filter (default ON)
@@ -359,8 +541,10 @@ void test_mirv_streams_commands_and_presets() {
     CHECK(console::shadow_atlas_spam_filter_enabled(), "shadowAtlasSpam filter can be re-enabled");
 
     CHECK(console::dispatch_local("mirv_streams record fps 60"), "record fps 60");
-    CHECK(console::dispatch_local("mirv_streams record campath 1"), "record campath 1");
-    CHECK(console::dispatch_local("mirv_streams record cam 1"), "record cam 1");
+    CHECK(console::dispatch_local("mirv_streams record campath enabled 1"), "record campath enabled 1");
+    CHECK(StreamsManager::instance().campath_autosave(), "record campath enabled state updated");
+    CHECK(console::dispatch_local("mirv_streams record cam enabled 1"), "record cam enabled 1");
+    CHECK(StreamsManager::instance().cam_export(), "record cam enabled state updated");
     CHECK(console::dispatch_local("mirv_streams record take clip"), "record take clip");
 
     sink.clear();

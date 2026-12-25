@@ -27,7 +27,7 @@ public:
     int argc() const override { return static_cast<int>(args_.size()); }
     const char* argv(int index) const override {
         if (index < 0 || index >= static_cast<int>(args_.size())) return "";
-        return args_[index].c_str();
+        return args_[static_cast<size_t>(index)].c_str();
     }
 
 private:
@@ -139,6 +139,18 @@ int unlock_sv_cheats();
 // Optional log file & test output capture
 void set_log_file(const std::string& path);
 void set_test_sink(std::string* sink);
+
+#ifdef HINAWW_UNIT_TEST
+// Unit-test hooks for exercising Source 2 CUtlVector<CUtlString> ABI growth paths offline
+struct Tier0AllocTestHooks {
+    void* (*alloc_fn)(size_t) = nullptr;
+    void* (*realloc_fn)(void*, size_t) = nullptr;
+    void (*free_fn)(void*) = nullptr;
+    void (*utlstr_set_fn)(cs2::CUtlString*, const char*) = nullptr;
+};
+void set_tier0_test_hooks(const Tier0AllocTestHooks* hooks);
+void push_s2_suggestions_for_test(cs2::CUtlVectorStr* out, const std::vector<std::string>& items);
+#endif
 
 } // namespace console
 } // namespace hinaww

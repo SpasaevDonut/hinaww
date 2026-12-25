@@ -427,7 +427,27 @@ HINAWW_CON_COMMAND_COMPLETER(mirv_cmd) {
     if (iequals(cmd1, "enabled")) {
         console::suggest_candidates(ctx, 2, {"0", "1"}, out_suggestions);
     } else if (iequals(cmd1, "addCurves")) {
-        console::suggest_candidates(ctx, 2, {"tick", "time"}, out_suggestions);
+        if (ctx.active_arg == 2) {
+            console::suggest_candidates(ctx, 2, {"tick", "time"}, out_suggestions);
+        } else if (ctx.active_arg >= 5) {
+            bool after_cmd_sep = false;
+            for (int i = 5; i < ctx.active_arg && i < args.argc(); ++i) {
+                if (std::strcmp(args.argv(i), "--") == 0) {
+                    after_cmd_sep = true;
+                    break;
+                }
+            }
+            if (!after_cmd_sep) {
+                const bool after_curve_start = (ctx.active_arg > 5 && std::strcmp(args.argv(ctx.active_arg - 1), "-") == 0);
+                if (after_curve_start) {
+                    console::suggest_candidates(ctx, ctx.active_arg,
+                        {"interp=linear", "interp=cubic", "space=rel", "space=abs"}, out_suggestions);
+                } else {
+                    console::suggest_candidates(ctx, ctx.active_arg,
+                        {"-", "--", "interp=linear", "interp=cubic", "space=rel", "space=abs"}, out_suggestions);
+                }
+            }
+        }
     } else if (iequals(cmd1, "edit")) {
         console::suggest_candidates(ctx, 2, {"start", "startTick"}, out_suggestions);
     }

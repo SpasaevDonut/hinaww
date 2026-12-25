@@ -24,10 +24,10 @@ mirv_streams record start
 mirv_streams record end
 mirv_streams record name "<directory>"
 mirv_streams record startMovieWav 0|1
-mirv_streams record campath 0|1
-mirv_streams record cam 0|1
+mirv_streams record campath enabled 0|1
+mirv_streams record cam enabled 0|1
 mirv_streams record screen enabled 0|1
-mirv_streams record format bmp|tga|png|exr
+mirv_streams record format tga|bmp         # OpenEXR depth via `edit <name> captureType depth*`
 
 mirv_streams settings add ffmpeg <name> "<ffmpeg options>"
 mirv_streams settings add sampler <name>
@@ -51,7 +51,7 @@ mirv_campath remove <index>
 mirv_campath print
 
 mirv_campath select all|none|invert|add #<min> #<max>
-mirv_campath edit start abs <time> | rel <delta>
+mirv_campath edit start abs <time> | delta+<seconds> | delta-<seconds>
 mirv_campath edit duration <seconds>
 mirv_campath edit position <x|*> <y|*> <z|*>
 mirv_campath edit fov <value>
@@ -90,9 +90,9 @@ Default controls in `mirv_input camera` mode: `W/A/S/D` move, `Space/Ctrl` (or `
 
 ```text
 mirv_camio export start "<file.cam>"
-mirv_camio export stop
+mirv_camio export end
 mirv_camio import start "<file.cam>"
-mirv_camio import stop
+mirv_camio import end
 
 mirv_fov <value>|default
 mirv_fov handleZoom enabled 0|1

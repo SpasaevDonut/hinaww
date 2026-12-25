@@ -399,6 +399,7 @@ RecordingSettingsManager::RecordingSettingsManager() {
 
 std::shared_ptr<RecordingSetting> RecordingSettingsManager::get_by_name(const char* name) const {
     if (!name) return nullptr;
+    std::lock_guard<std::mutex> lk(mutex_);
     auto it = settings_.find(name);
     return it != settings_.end() ? it->second : nullptr;
 }
@@ -408,10 +409,22 @@ std::shared_ptr<RecordingSetting> RecordingSettingsManager::default_setting() co
 }
 
 std::vector<std::string> RecordingSettingsManager::list_names() const {
+    std::lock_guard<std::mutex> lk(mutex_);
     std::vector<std::string> names;
     names.reserve(settings_.size());
     for (const auto& kv : settings_) {
         names.push_back(kv.second ? kv.second->name() : kv.first);
+    }
+    return names;
+}
+
+std::vector<std::string> RecordingSettingsManager::list_removable_names() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    std::vector<std::string> names;
+    for (const auto& kv : settings_) {
+        if (kv.second && !kv.second->is_protected()) {
+            names.push_back(kv.second->name());
+        }
     }
     return names;
 }
@@ -423,9 +436,17 @@ void RecordingSettingsManager::console(const CommandArgs& args) {
     if (argc >= 2) {
         const char* arg1 = args.argv(1);
         if (iequals(arg1, "print")) {
-            for (const auto& kv : settings_) {
-                console::message("%s%s\n", kv.second->name().c_str(),
-                                 kv.second->is_protected() ? " (protected)" : "");
+            std::vector<std::pair<std::string, bool>> snapshot;
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                snapshot.reserve(settings_.size());
+                for (const auto& kv : settings_) {
+                    snapshot.emplace_back(kv.second->name(), kv.second->is_protected());
+                }
+            }
+            for (const auto& kv : snapshot) {
+                console::message("%s%s\n", kv.first.c_str(),
+                                 kv.second ? " (protected)" : "");
             }
             return;
         } else if (iequals(arg1, "edit") && argc >= 3) {
@@ -438,6 +459,7 @@ void RecordingSettingsManager::console(const CommandArgs& args) {
             s->console_edit(sub);
             return;
         } else if (iequals(arg1, "remove") && argc >= 3) {
+            std::lock_guard<std::mutex> lk(mutex_);
             auto it = settings_.find(args.argv(2));
             if (it == settings_.end()) {
                 console::warning("AFXERROR: There is no recording setting named %s.\n", args.argv(2));
@@ -452,33 +474,36 @@ void RecordingSettingsManager::console(const CommandArgs& args) {
         } else if (iequals(arg1, "add")) {
             if (argc >= 3) {
                 const char* kind = args.argv(2);
-                auto validate_name = [&](const char* nm) -> bool {
+                auto validate_name_locked = [&](const char* nm) -> bool {
                     if (istarts_with(nm, "afx")) {
                         console::warning("AFXERROR: Custom presets must not begin with \"afx\".\n");
                         return false;
                     }
-                    if (get_by_name(nm)) {
+                    if (settings_.find(nm) != settings_.end()) {
                         console::warning("AFXERROR: There is already a setting named %s\n", nm);
                         return false;
                     }
                     return true;
                 };
                 if (iequals(kind, "ffmpeg") && argc == 5) {
-                    if (validate_name(args.argv(3))) {
+                    std::lock_guard<std::mutex> lk(mutex_);
+                    if (validate_name_locked(args.argv(3))) {
                         auto s = std::make_shared<FfmpegSetting>(args.argv(3), false, args.argv(4),
                                                                  "{STREAM_PATH}/video.mp4", false);
                         settings_[s->name()] = std::move(s);
                     }
                     return;
                 } else if (iequals(kind, "ffmpegEx") && argc == 5) {
-                    if (validate_name(args.argv(3))) {
+                    std::lock_guard<std::mutex> lk(mutex_);
+                    if (validate_name_locked(args.argv(3))) {
                         auto s = std::make_shared<FfmpegSetting>(args.argv(3), false, args.argv(4),
                                                                  "{STREAM_PATH}/video.mp4", true);
                         settings_[s->name()] = std::move(s);
                     }
                     return;
                 } else if (iequals(kind, "sampler") && argc == 4) {
-                    if (validate_name(args.argv(3))) {
+                    std::lock_guard<std::mutex> lk(mutex_);
+                    if (validate_name_locked(args.argv(3))) {
                         auto s = std::make_shared<SamplerSetting>(
                             args.argv(3), false, default_setting_,
                             OutSamplerStream::Method::Trapezoid, 30.0, 1.0, 1.0);
@@ -486,15 +511,17 @@ void RecordingSettingsManager::console(const CommandArgs& args) {
                     }
                     return;
                 } else if (iequals(kind, "multi") && argc == 4) {
-                    if (validate_name(args.argv(3))) {
+                    std::lock_guard<std::mutex> lk(mutex_);
+                    if (validate_name_locked(args.argv(3))) {
                         auto s = std::make_shared<MultiSetting>(args.argv(3), false);
                         settings_[s->name()] = std::move(s);
                     }
                     return;
                 } else if (iequals(kind, "interleave") && argc >= 4) {
+                    std::lock_guard<std::mutex> lk(mutex_);
                     size_t cnt = static_cast<size_t>(argc - 3);
                     for (int i = 3; i < argc; ++i) {
-                        if (!validate_name(args.argv(i))) return;
+                        if (!validate_name_locked(args.argv(i))) return;
                     }
                     auto root = std::make_shared<InterleaveSetting>(args.argv(3), default_setting_, cnt);
                     settings_[root->name()] = root;
