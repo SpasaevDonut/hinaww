@@ -1,5 +1,7 @@
 #include "hook/vulkan_streams.h"
 #include "hook/campath_drawer.h"
+#include "hook/campath_shader_spv.h"
+#include "hook/depth_shader_spv.h"
 #include "hook/mirv_camio.h"
 #include "hook/mirv_campath.h"
 #include "hook/mirv_time.h"
@@ -74,11 +76,23 @@ void linearize_depth_buffer(const float* raw_depth, int width, int height,
                                  ? std::log(std::max(1.0 + 1e-9, 1.0 + (c_out_far - c_out_near)))
                                  : std::log(std::max(1.0 + 1e-9, 1.0 + (c_out_near - c_out_far)));
 
-    // Spherical correction factors for Linear / LogE modes
-    const double fov_rad = g_last_camera.fov * (M_PI / 180.0);
-    const double aspect = height > 0 ? static_cast<double>(width) / static_cast<double>(height) : (16.0 / 9.0);
-    const double tan_half_h = (aspect / (4.0 / 3.0)) * std::tan(0.5 * fov_rad);
-    const double tan_half_v = tan_half_h / aspect;
+    // Spherical correction factors for Linear / LogE modes (use exact CS2 ProjectionMatrix when available)
+    double tan_half_h = 1.0;
+    double tan_half_v = 1.0;
+    if (g_last_camera.has_proj &&
+        std::abs(g_last_camera.proj[0][0]) > 1e-4 &&
+        std::abs(g_last_camera.proj[1][1]) > 1e-4) {
+        tan_half_h = 1.0 / std::abs(g_last_camera.proj[0][0]);
+        tan_half_v = 1.0 / std::abs(g_last_camera.proj[1][1]);
+    } else {
+        const double fov_rad = g_last_camera.fov * (M_PI / 180.0);
+        const double aspect = (g_last_camera.aspect_ratio > 0.01)
+                                  ? g_last_camera.aspect_ratio
+                                  : (height > 0 ? static_cast<double>(width) / static_cast<double>(height)
+                                                : (16.0 / 9.0));
+        tan_half_h = (aspect / (4.0 / 3.0)) * std::tan(0.5 * fov_rad);
+        tan_half_v = tan_half_h / aspect;
+    }
 
     float* f_dst = exr_out ? reinterpret_cast<float*>(out_img.data.data()) : nullptr;
     uint8_t* b_dst = exr_out ? nullptr : out_img.data.data();
@@ -267,7 +281,84 @@ struct DeviceState {
     PFN_vkUnmapMemory unmap_memory = nullptr;
     PFN_vkInvalidateMappedMemoryRanges invalidate_mem = nullptr;
     PFN_vkFlushMappedMemoryRanges flush_mem = nullptr;
+
+    // Zero-latency GPU depth preview pipeline functions
+    PFN_vkCreateShaderModule create_shader_module = nullptr;
+    PFN_vkDestroyShaderModule destroy_shader_module = nullptr;
+    PFN_vkCreateSampler create_sampler = nullptr;
+    PFN_vkDestroySampler destroy_sampler = nullptr;
+    PFN_vkCreateDescriptorSetLayout create_desc_set_layout = nullptr;
+    PFN_vkDestroyDescriptorSetLayout destroy_desc_set_layout = nullptr;
+    PFN_vkCreateDescriptorPool create_desc_pool = nullptr;
+    PFN_vkDestroyDescriptorPool destroy_desc_pool = nullptr;
+    PFN_vkAllocateDescriptorSets alloc_desc_sets = nullptr;
+    PFN_vkFreeDescriptorSets free_desc_sets = nullptr;
+    PFN_vkUpdateDescriptorSets update_desc_sets = nullptr;
+    PFN_vkCreatePipelineLayout create_pipeline_layout = nullptr;
+    PFN_vkDestroyPipelineLayout destroy_pipeline_layout = nullptr;
+    PFN_vkCreateGraphicsPipelines create_graphics_pipelines = nullptr;
+    PFN_vkDestroyPipeline destroy_pipeline = nullptr;
+    PFN_vkCmdBindPipeline cmd_bind_pipeline = nullptr;
+    PFN_vkCmdBindDescriptorSets cmd_bind_desc_sets = nullptr;
+    PFN_vkCmdBindVertexBuffers cmd_bind_vertex_buffers = nullptr;
+    PFN_vkCmdPushConstants cmd_push_constants = nullptr;
+    PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
+
+    // Cached GPU resources for fullscreen depth preview (rendered before Panorama UI)
+    struct DepthSampleBinding {
+        VkImageView view = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+    };
+    struct DepthGpuState {
+        bool init_attempted = false;
+        bool ready = false;
+        VkShaderModule vert_mod = VK_NULL_HANDLE;
+        VkShaderModule frag_mod = VK_NULL_HANDLE;
+        VkSampler sampler = VK_NULL_HANDLE;
+        VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
+        VkDescriptorPool desc_pool = VK_NULL_HANDLE;
+        VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+        std::unordered_map<uint64_t, VkPipeline> pipelines;
+        std::unordered_map<VkImage, DepthSampleBinding> depth_bindings;
+    } depth_gpu;
+
+    // Cached GPU resources for zero-latency campath overlay (rendered before Panorama UI)
+    struct CampathGpuState {
+        static constexpr size_t kRingSlots = 4;
+        static constexpr size_t kMaxVertsPerSlot = 16384; // 384 KB/slot
+        bool init_attempted = false;
+        bool ready = false;
+        VkShaderModule vert_mod = VK_NULL_HANDLE;
+        VkShaderModule frag_mod = VK_NULL_HANDLE;
+        VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+        std::unordered_map<uint64_t, VkPipeline> pipelines;
+        VkBuffer vbuf[kRingSlots]{};
+        VkDeviceMemory vmem[kRingSlots]{};
+        CampathVertex* vmapped[kRingSlots]{};
+        size_t ring_idx = 0;
+    } campath_gpu;
 };
+
+struct DepthPreviewPushConstants {
+    float near_z;
+    float far_z;
+    float normal_near;
+    float normal_far;
+    float out_near;
+    float out_far;
+    float tan_half_h;
+    float tan_half_v;
+    float width;
+    float height;
+    int32_t depth_mode;
+    int32_t depth_channels;
+    int32_t is_srgb;
+    int32_t pad0;
+    int32_t pad1;
+    int32_t pad2;
+};
+static_assert(sizeof(DepthPreviewPushConstants) == 64, "DepthPreviewPushConstants must be 64 bytes");
 
 struct SwapchainInfo {
     VkDevice device = VK_NULL_HANDLE;
@@ -355,6 +446,11 @@ struct PassConfig {
     bool need_before_ui = false;
     bool need_after_ui = false;
     bool need_depth = false;
+    bool preview_depth_gpu = false;
+    StreamDepthMode preview_depth_mode = StreamDepthMode::PyramidalLinear;
+    StreamDepthChannels preview_depth_channels = StreamDepthChannels::Dithered;
+    float preview_depth_val = 4096.0f;
+    float preview_depth_val_max = 0.0f;
 };
 
 struct PassSnapshots {
@@ -367,6 +463,7 @@ struct PassSnapshots {
     bool captured_depth = false;
     bool depth_ready = false;
     bool cleared_before_ui = false;
+    bool gpu_depth_preview_done = false;
 };
 
 struct EndSdrSnapJob {
@@ -380,6 +477,37 @@ struct EndSdrSnapJob {
     bool is_before_ui = false;
 };
 
+struct EndDepthPreviewJob {
+    bool valid = false;
+    int pass_idx = -1;
+    VkImage target_img = VK_NULL_HANDLE;
+    VkImageView target_view = VK_NULL_HANDLE;
+    VkImageLayout target_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    uint32_t target_w = 0;
+    uint32_t target_h = 0;
+    VkImage depth_img = VK_NULL_HANDLE;
+    VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+    VkImageLayout depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+    VkDescriptorSet desc_set = VK_NULL_HANDLE;
+    DepthPreviewPushConstants pc{};
+};
+
+struct EndCampathJob {
+    bool valid = false;
+    VkImage target_img = VK_NULL_HANDLE;
+    VkImageView target_view = VK_NULL_HANDLE;
+    VkImageLayout target_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    uint32_t target_w = 0;
+    uint32_t target_h = 0;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+    VkBuffer vbuf = VK_NULL_HANDLE;
+    uint32_t vert_count = 0;
+    int32_t is_srgb = 0;
+};
+
 std::unordered_map<VkDevice, DeviceState> g_devices;
 std::unordered_map<VkQueue, VkDevice> g_queue_to_device;
 std::unordered_map<VkSwapchainKHR, SwapchainInfo> g_swapchains;
@@ -390,6 +518,11 @@ std::unordered_map<VkRenderPass, RenderPassInfo> g_render_passes;
 std::unordered_map<VkFramebuffer, FramebufferInfo> g_framebuffers;
 std::unordered_map<VkCommandBuffer, bool> g_cmd_in_main_hdr;
 std::unordered_map<VkCommandBuffer, EndSdrSnapJob> g_cmd_end_sdr;
+std::unordered_map<VkCommandBuffer, EndDepthPreviewJob> g_cmd_end_depth_preview;
+std::unordered_map<VkCommandBuffer, EndCampathJob> g_cmd_end_campath;
+bool g_gpu_depth_preview_logged = false;
+bool g_gpu_campath_logged = false;
+bool g_gpu_campath_drawn_since_present = false;
 VkImage g_last_main_depth = VK_NULL_HANDLE;
 VkFormat g_last_main_depth_format = VK_FORMAT_UNDEFINED;
 TrackedDepth g_tracked_depth;
@@ -403,9 +536,20 @@ bool g_main_viewport_logged = false;
 std::atomic<int> g_debug_frame_budget{0};
 std::atomic<int> g_level_init_gen{0};
 std::atomic<int> g_engine_active_pass_idx{-1};
-thread_local int g_tls_vk_pass_idx = -1;
+thread_local FrameCameraTag g_tls_vk_frame_tag{};
 std::mutex g_stream_tag_mutex;
-std::unordered_map<void*, int> g_stream_to_pass;
+struct TaggedStreamEntry {
+    FrameCameraTag tag{};
+};
+CameraState g_engine_cam_snap{};
+double g_engine_cam_time = 0.0;
+bool g_engine_has_cam = false;
+uint64_t g_engine_cam_frame_id = 0;
+CameraState g_render_last_cam{};
+double g_render_last_time = 0.0;
+bool g_render_has_cam = false;
+uint64_t g_last_gpu_campath_frame_id = 0;
+std::unordered_map<void*, TaggedStreamEntry> g_stream_to_tag;
 
 DeviceState* find_device(VkDevice dev) {
     auto it = g_devices.find(dev);
@@ -501,6 +645,7 @@ void destroy_snapshot_images_locked(VkDevice dev) {
         ps.captured_depth = false;
         ps.depth_ready = false;
         ps.cleared_before_ui = false;
+        ps.gpu_depth_preview_done = false;
     }
     for (auto& r : g_retired_snaps) free_one(r);
     g_retired_snaps.clear();
@@ -514,7 +659,413 @@ void reset_pass_frame_flags_locked() {
         ps.captured_depth = false;
         ps.depth_ready = false;
         ps.cleared_before_ui = false;
+        ps.gpu_depth_preview_done = false;
     }
+}
+
+bool ensure_depth_gpu_ready_locked(DeviceState& ds) {
+    auto& g = ds.depth_gpu;
+    if (g.ready) return true;
+    if (g.init_attempted) return false;
+    g.init_attempted = true;
+
+    if (!ds.create_shader_module || !ds.create_sampler || !ds.create_desc_set_layout ||
+        !ds.create_desc_pool || !ds.alloc_desc_sets || !ds.update_desc_sets ||
+        !ds.create_pipeline_layout || !ds.create_graphics_pipelines ||
+        !ds.cmd_begin_rendering || !ds.cmd_end_rendering || !ds.cmd_pipeline_barrier ||
+        !ds.cmd_bind_pipeline || !ds.cmd_bind_desc_sets || !ds.cmd_push_constants ||
+        !ds.cmd_set_viewport || !ds.cmd_set_scissor || !ds.cmd_draw || !ds.create_image_view) {
+        console::log_info("GPU depth preview unavailable: missing Vulkan device function pointers\n");
+        return false;
+    }
+
+    VkShaderModuleCreateInfo vci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    vci.codeSize = sizeof(vk_spv::kDepthPreviewVert);
+    vci.pCode = vk_spv::kDepthPreviewVert;
+    if (VkResult r = ds.create_shader_module(ds.device, &vci, nullptr, &g.vert_mod); r != VK_SUCCESS) {
+        console::log_info("GPU depth preview init failed: create_shader_module(vert) err=%d\n", static_cast<int>(r));
+        return false;
+    }
+
+    VkShaderModuleCreateInfo fci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    fci.codeSize = sizeof(vk_spv::kDepthPreviewFrag);
+    fci.pCode = vk_spv::kDepthPreviewFrag;
+    if (VkResult r = ds.create_shader_module(ds.device, &fci, nullptr, &g.frag_mod); r != VK_SUCCESS) {
+        console::log_info("GPU depth preview init failed: create_shader_module(frag) err=%d\n", static_cast<int>(r));
+        return false;
+    }
+
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.magFilter = VK_FILTER_NEAREST;
+    sci.minFilter = VK_FILTER_NEAREST;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.maxLod = 0.0f;
+    if (VkResult r = ds.create_sampler(ds.device, &sci, nullptr, &g.sampler); r != VK_SUCCESS) {
+        console::log_info("GPU depth preview init failed: create_sampler err=%d\n", static_cast<int>(r));
+        return false;
+    }
+
+    VkDescriptorSetLayoutBinding bind{};
+    bind.binding = 0;
+    bind.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bind.descriptorCount = 1;
+    bind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dslci.bindingCount = 1;
+    dslci.pBindings = &bind;
+    if (VkResult r = ds.create_desc_set_layout(ds.device, &dslci, nullptr, &g.desc_layout); r != VK_SUCCESS) {
+        console::log_info("GPU depth preview init failed: create_desc_set_layout err=%d\n", static_cast<int>(r));
+        return false;
+    }
+
+    VkDescriptorPoolSize pool_sz{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    dpci.maxSets = 64;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &pool_sz;
+    if (VkResult r = ds.create_desc_pool(ds.device, &dpci, nullptr, &g.desc_pool); r != VK_SUCCESS) {
+        console::log_info("GPU depth preview init failed: create_desc_pool err=%d\n", static_cast<int>(r));
+        return false;
+    }
+
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    pcr.offset = 0;
+    pcr.size = sizeof(DepthPreviewPushConstants);
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &g.desc_layout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    if (VkResult r = ds.create_pipeline_layout(ds.device, &plci, nullptr, &g.pipe_layout); r != VK_SUCCESS) {
+        console::log_info("GPU depth preview init failed: create_pipeline_layout err=%d\n", static_cast<int>(r));
+        return false;
+    }
+
+    g.ready = true;
+    console::log_info("GPU depth preview pipeline resources initialized OK\n");
+    return true;
+}
+
+VkPipeline get_or_create_depth_pipeline_locked(DeviceState& ds, VkFormat color_fmt, VkSampleCountFlagBits samples) {
+    if (!ensure_depth_gpu_ready_locked(ds)) return VK_NULL_HANDLE;
+    auto& g = ds.depth_gpu;
+    const uint64_t key = (static_cast<uint64_t>(color_fmt) << 32) | static_cast<uint64_t>(samples);
+    if (auto it = g.pipelines.find(key); it != g.pipelines.end()) return it->second;
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = g.vert_mod;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = g.frag_mod;
+    stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = samples;
+
+    VkPipelineColorBlendAttachmentState cb_att{};
+    cb_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cb_att;
+
+    const VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = dyn_states;
+
+    VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    rend.colorAttachmentCount = 1;
+    rend.pColorAttachmentFormats = &color_fmt;
+
+    VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pci.pNext = &rend;
+    pci.stageCount = 2;
+    pci.pStages = stages;
+    pci.pVertexInputState = &vi;
+    pci.pInputAssemblyState = &ia;
+    pci.pViewportState = &vp;
+    pci.pRasterizationState = &rs;
+    pci.pMultisampleState = &ms;
+    pci.pColorBlendState = &cb;
+    pci.pDynamicState = &dyn;
+    pci.layout = g.pipe_layout;
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (VkResult r = ds.create_graphics_pipelines(ds.device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipe); r != VK_SUCCESS) {
+        console::log_info("GPU depth preview: create_graphics_pipelines(fmt=%d samples=%d) err=%d\n",
+                          static_cast<int>(color_fmt), static_cast<int>(samples), static_cast<int>(r));
+        return VK_NULL_HANDLE;
+    }
+    g.pipelines[key] = pipe;
+    return pipe;
+}
+
+VkDescriptorSet get_or_create_depth_binding_locked(DeviceState& ds, VkImage depth_img, VkFormat depth_fmt) {
+    if (!ensure_depth_gpu_ready_locked(ds) || depth_img == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    auto& g = ds.depth_gpu;
+    if (auto it = g.depth_bindings.find(depth_img); it != g.depth_bindings.end()) {
+        return it->second.set;
+    }
+
+    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    ivci.image = depth_img;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = depth_fmt;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    VkImageView view = VK_NULL_HANDLE;
+    if (ds.create_image_view(ds.device, &ivci, nullptr, &view) != VK_SUCCESS || view == VK_NULL_HANDLE) {
+        return VK_NULL_HANDLE;
+    }
+
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dsai.descriptorPool = g.desc_pool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &g.desc_layout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (ds.alloc_desc_sets(ds.device, &dsai, &set) != VK_SUCCESS || set == VK_NULL_HANDLE) {
+        if (ds.destroy_image_view) ds.destroy_image_view(ds.device, view, nullptr);
+        return VK_NULL_HANDLE;
+    }
+
+    VkDescriptorImageInfo dii{};
+    dii.sampler = g.sampler;
+    dii.imageView = view;
+    dii.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+
+    VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    wds.dstSet = set;
+    wds.dstBinding = 0;
+    wds.descriptorCount = 1;
+    wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wds.pImageInfo = &dii;
+    ds.update_desc_sets(ds.device, 1, &wds, 0, nullptr);
+
+    g.depth_bindings[depth_img] = {view, set, depth_fmt};
+    return set;
+}
+
+bool is_srgb_format(VkFormat fmt) {
+    return fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_R8G8B8A8_SRGB;
+}
+
+bool ensure_campath_gpu_ready_locked(DeviceState& ds) {
+    auto& g = ds.campath_gpu;
+    if (g.ready) return true;
+    if (g.init_attempted) return false;
+    g.init_attempted = true;
+
+    if (!ds.create_shader_module || !ds.create_pipeline_layout || !ds.create_graphics_pipelines ||
+        !ds.create_buffer || !ds.get_buffer_mem_req || !ds.alloc_memory ||
+        !ds.bind_buffer_mem || !ds.map_memory ||
+        !ds.cmd_begin_rendering || !ds.cmd_end_rendering || !ds.cmd_pipeline_barrier ||
+        !ds.cmd_bind_pipeline || !ds.cmd_bind_vertex_buffers || !ds.cmd_push_constants ||
+        !ds.cmd_set_viewport || !ds.cmd_set_scissor || !ds.cmd_draw) {
+        console::log_info("GPU campath overlay unavailable: missing Vulkan device function pointers\n");
+        return false;
+    }
+
+    VkShaderModuleCreateInfo vci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    vci.codeSize = sizeof(kCampathOverlayVertSpv);
+    vci.pCode = kCampathOverlayVertSpv;
+    if (VkResult r = ds.create_shader_module(ds.device, &vci, nullptr, &g.vert_mod); r != VK_SUCCESS) {
+        console::log_info("GPU campath overlay init failed: vert shader err=%d\n", static_cast<int>(r));
+        return false;
+    }
+
+    VkShaderModuleCreateInfo fci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    fci.codeSize = sizeof(kCampathOverlayFragSpv);
+    fci.pCode = kCampathOverlayFragSpv;
+    if (VkResult r = ds.create_shader_module(ds.device, &fci, nullptr, &g.frag_mod); r != VK_SUCCESS) {
+        console::log_info("GPU campath overlay init failed: frag shader err=%d\n", static_cast<int>(r));
+        return false;
+    }
+
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    pcr.offset = 0;
+    pcr.size = sizeof(int32_t);
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    if (VkResult r = ds.create_pipeline_layout(ds.device, &plci, nullptr, &g.pipe_layout); r != VK_SUCCESS) {
+        console::log_info("GPU campath overlay init failed: pipe_layout err=%d\n", static_cast<int>(r));
+        return false;
+    }
+
+    const VkDeviceSize slot_bytes = DeviceState::CampathGpuState::kMaxVertsPerSlot * sizeof(CampathVertex);
+    for (size_t i = 0; i < DeviceState::CampathGpuState::kRingSlots; ++i) {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = slot_bytes;
+        bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (ds.create_buffer(ds.device, &bci, nullptr, &g.vbuf[i]) != VK_SUCCESS) {
+            return false;
+        }
+        VkMemoryRequirements mr{};
+        ds.get_buffer_mem_req(ds.device, g.vbuf[i], &mr);
+        uint32_t mem_idx = find_memory_type(
+            ds.phys_dev, mr.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (mem_idx == UINT32_MAX) {
+            mem_idx = find_memory_type(ds.phys_dev, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        }
+        if (mem_idx == UINT32_MAX) return false;
+
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = mem_idx;
+        if (ds.alloc_memory(ds.device, &mai, nullptr, &g.vmem[i]) != VK_SUCCESS) return false;
+        if (ds.bind_buffer_mem(ds.device, g.vbuf[i], g.vmem[i], 0) != VK_SUCCESS) return false;
+        void* ptr = nullptr;
+        if (ds.map_memory(ds.device, g.vmem[i], 0, slot_bytes, 0, &ptr) != VK_SUCCESS || !ptr) return false;
+        g.vmapped[i] = reinterpret_cast<CampathVertex*>(ptr);
+    }
+
+    g.ready = true;
+    console::log_info("GPU campath overlay pipeline resources initialized OK\n");
+    return true;
+}
+
+VkPipeline get_or_create_campath_pipeline_locked(DeviceState& ds, VkFormat color_fmt,
+                                                 VkSampleCountFlagBits samples) {
+    if (!ensure_campath_gpu_ready_locked(ds)) return VK_NULL_HANDLE;
+    auto& g = ds.campath_gpu;
+    const uint64_t key = (static_cast<uint64_t>(color_fmt) << 32) | static_cast<uint64_t>(samples);
+    if (auto it = g.pipelines.find(key); it != g.pipelines.end()) return it->second;
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = g.vert_mod;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = g.frag_mod;
+    stages[1].pName = "main";
+
+    VkVertexInputBindingDescription vbind{};
+    vbind.binding = 0;
+    vbind.stride = sizeof(CampathVertex);
+    vbind.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+    VkVertexInputAttributeDescription vattrs[2]{};
+    vattrs[0].location = 0;
+    vattrs[0].binding = 0;
+    vattrs[0].format = VK_FORMAT_R32G32_SFLOAT;
+    vattrs[0].offset = 0;
+    vattrs[1].location = 1;
+    vattrs[1].binding = 0;
+    vattrs[1].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    vattrs[1].offset = 8;
+
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.vertexBindingDescriptionCount = 1;
+    vi.pVertexBindingDescriptions = &vbind;
+    vi.vertexAttributeDescriptionCount = 2;
+    vi.pVertexAttributeDescriptions = vattrs;
+
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = samples;
+
+    VkPipelineColorBlendAttachmentState cb_att{};
+    cb_att.blendEnable = VK_TRUE;
+    cb_att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cb_att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cb_att.colorBlendOp = VK_BLEND_OP_ADD;
+    cb_att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cb_att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cb_att.alphaBlendOp = VK_BLEND_OP_ADD;
+    cb_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cb_att;
+
+    const VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = dyn_states;
+
+    VkPipelineRenderingCreateInfo rend{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    rend.colorAttachmentCount = 1;
+    rend.pColorAttachmentFormats = &color_fmt;
+
+    VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pci.pNext = &rend;
+    pci.stageCount = 2;
+    pci.pStages = stages;
+    pci.pVertexInputState = &vi;
+    pci.pInputAssemblyState = &ia;
+    pci.pViewportState = &vp;
+    pci.pRasterizationState = &rs;
+    pci.pMultisampleState = &ms;
+    pci.pColorBlendState = &cb;
+    pci.pDynamicState = &dyn;
+    pci.layout = g.pipe_layout;
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (VkResult r = ds.create_graphics_pipelines(ds.device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipe); r != VK_SUCCESS) {
+        console::log_info("GPU campath overlay: create_graphics_pipelines(fmt=%d samples=%d) err=%d\n",
+                          static_cast<int>(color_fmt), static_cast<int>(samples), static_cast<int>(r));
+        return VK_NULL_HANDLE;
+    }
+    g.pipelines[key] = pipe;
+    return pipe;
+}
+
+CameraState get_active_render_camera(double& out_cur_time) {
+    if (g_tls_vk_frame_tag.has_cam) {
+        out_cur_time = g_tls_vk_frame_tag.cur_time;
+        return g_tls_vk_frame_tag.cam;
+    }
+    std::lock_guard<std::mutex> lk(g_stream_tag_mutex);
+    if (g_render_has_cam) {
+        out_cur_time = g_render_last_time;
+        return g_render_last_cam;
+    }
+    if (g_engine_has_cam) {
+        out_cur_time = g_engine_cam_time;
+        return g_engine_cam_snap;
+    }
+    out_cur_time = g_mirv_time.get_time();
+    return g_last_camera;
 }
 
 void set_pass_configs_locked(std::vector<PassConfig>&& cfgs) {
@@ -662,7 +1213,28 @@ VkResult VKAPI_CALL my_vkCreateDevice(VkPhysicalDevice physicalDevice,
         ds.invalidate_mem = reinterpret_cast<PFN_vkInvalidateMappedMemoryRanges>(load("vkInvalidateMappedMemoryRanges"));
         ds.flush_mem = reinterpret_cast<PFN_vkFlushMappedMemoryRanges>(load("vkFlushMappedMemoryRanges"));
 
-        g_devices[*pDevice] = ds;
+        ds.create_shader_module = reinterpret_cast<PFN_vkCreateShaderModule>(load("vkCreateShaderModule"));
+        ds.destroy_shader_module = reinterpret_cast<PFN_vkDestroyShaderModule>(load("vkDestroyShaderModule"));
+        ds.create_sampler = reinterpret_cast<PFN_vkCreateSampler>(load("vkCreateSampler"));
+        ds.destroy_sampler = reinterpret_cast<PFN_vkDestroySampler>(load("vkDestroySampler"));
+        ds.create_desc_set_layout = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(load("vkCreateDescriptorSetLayout"));
+        ds.destroy_desc_set_layout = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(load("vkDestroyDescriptorSetLayout"));
+        ds.create_desc_pool = reinterpret_cast<PFN_vkCreateDescriptorPool>(load("vkCreateDescriptorPool"));
+        ds.destroy_desc_pool = reinterpret_cast<PFN_vkDestroyDescriptorPool>(load("vkDestroyDescriptorPool"));
+        ds.alloc_desc_sets = reinterpret_cast<PFN_vkAllocateDescriptorSets>(load("vkAllocateDescriptorSets"));
+        ds.free_desc_sets = reinterpret_cast<PFN_vkFreeDescriptorSets>(load("vkFreeDescriptorSets"));
+        ds.update_desc_sets = reinterpret_cast<PFN_vkUpdateDescriptorSets>(load("vkUpdateDescriptorSets"));
+        ds.create_pipeline_layout = reinterpret_cast<PFN_vkCreatePipelineLayout>(load("vkCreatePipelineLayout"));
+        ds.destroy_pipeline_layout = reinterpret_cast<PFN_vkDestroyPipelineLayout>(load("vkDestroyPipelineLayout"));
+        ds.create_graphics_pipelines = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(load("vkCreateGraphicsPipelines"));
+        ds.destroy_pipeline = reinterpret_cast<PFN_vkDestroyPipeline>(load("vkDestroyPipeline"));
+        ds.cmd_bind_pipeline = reinterpret_cast<PFN_vkCmdBindPipeline>(load("vkCmdBindPipeline"));
+        ds.cmd_bind_desc_sets = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(load("vkCmdBindDescriptorSets"));
+        ds.cmd_bind_vertex_buffers = reinterpret_cast<PFN_vkCmdBindVertexBuffers>(load("vkCmdBindVertexBuffers"));
+        ds.cmd_push_constants = reinterpret_cast<PFN_vkCmdPushConstants>(load("vkCmdPushConstants"));
+        ds.cmd_set_scissor = reinterpret_cast<PFN_vkCmdSetScissor>(load("vkCmdSetScissor"));
+
+        g_devices[*pDevice] = std::move(ds);
         console::log_info("Vulkan device created & hooked (device=%p, family=%u)\n",
                           reinterpret_cast<void*>(*pDevice), ds.graphics_family);
     }
@@ -820,7 +1392,19 @@ void VKAPI_CALL my_vkDestroyImage(VkDevice device, VkImage image, const VkAlloca
     PFN_vkDestroyImage real_fn = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_vk_mutex);
-        if (auto* ds = find_device(device)) real_fn = ds->destroy_image;
+        if (auto* ds = find_device(device)) {
+            real_fn = ds->destroy_image;
+            auto bit = ds->depth_gpu.depth_bindings.find(image);
+            if (bit != ds->depth_gpu.depth_bindings.end()) {
+                if (bit->second.set && ds->free_desc_sets && ds->depth_gpu.desc_pool) {
+                    ds->free_desc_sets(device, ds->depth_gpu.desc_pool, 1, &bit->second.set);
+                }
+                if (bit->second.view && ds->destroy_image_view) {
+                    ds->destroy_image_view(device, bit->second.view, nullptr);
+                }
+                ds->depth_gpu.depth_bindings.erase(bit);
+            }
+        }
         g_images.erase(image);
         g_depth_images.erase(image);
         if (g_last_main_depth == image) g_last_main_depth = VK_NULL_HANDLE;
@@ -1017,7 +1601,7 @@ void VKAPI_CALL my_vkCmdResolveImage(VkCommandBuffer cmd, VkImage src, VkImageLa
     }
     if (g_debug_frame_budget.load(std::memory_order_relaxed) > 0) {
         console::log_info("[VKDBG tid=%ld pass=%d] CmdResolveImage src=%p -> dst=%p\n",
-                          static_cast<long>(syscall(SYS_gettid)), g_tls_vk_pass_idx,
+                          static_cast<long>(syscall(SYS_gettid)), g_tls_vk_frame_tag.pass_idx,
                           reinterpret_cast<void*>(src), reinterpret_cast<void*>(dst));
     }
     if (real_fn) real_fn(cmd, src, srcLayout, dst, dstLayout, regionCount, pRegions);
@@ -1274,7 +1858,7 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
              std::abs(static_cast<int>(ext_h) - static_cast<int>(sc_h)) <= 32);
 
         // Resolve exact pass index for this worker thread (tagged via SWCL::Commit -> ExecuteCommandStream)
-        const int tls_p = g_tls_vk_pass_idx;
+        const int tls_p = g_tls_vk_frame_tag.pass_idx;
         if (!g_pass_configs.empty()) {
             if (tls_p >= 0 && static_cast<size_t>(tls_p) < g_pass_configs.size()) {
                 resolved_pass_idx = tls_p;
@@ -1282,6 +1866,12 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
                 resolved_pass_idx = 0;
             }
         }
+        const bool is_sdr_display_target =
+            pInfo && pInfo->colorAttachmentCount == 1 && c0_img != VK_NULL_HANDLE &&
+            is_same_sdr_family(c0_fmt, sc_fmt) && matches_ui_res && c0_w >= 320 && c0_h >= 240 &&
+            (c0_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 && ds;
+        const bool is_post_process_pass = is_sdr_display_target && (pInfo->pDepthAttachment == nullptr);
+
         if (resolved_pass_idx >= 0) {
             const auto& cfg = g_pass_configs[static_cast<size_t>(resolved_pass_idx)];
             auto& snap = g_pass_snaps[static_cast<size_t>(resolved_pass_idx)];
@@ -1291,10 +1881,7 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
             // 1. Per-pass SDR BeforeUi & AfterUi snapshots
             // Match only the main SDR display target format family (e.g. BGRA for BGRA swapchain),
             // ignoring Panorama's RGBA offscreen/blur helper surfaces!
-            if (pInfo && pInfo->colorAttachmentCount == 1 && c0_img != VK_NULL_HANDLE &&
-                is_same_sdr_family(c0_fmt, sc_fmt) && matches_ui_res && c0_w >= 320 && c0_h >= 240 &&
-                (c0_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 && ds) {
-                const bool is_post_process_pass = (pInfo->pDepthAttachment == nullptr);
+            if (is_sdr_display_target) {
                 const bool is_first_ui_pass =
                     pInfo->pDepthAttachment != nullptr &&
                     pInfo->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
@@ -1315,6 +1902,97 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
                         g_cmd_end_sdr[cmd] = {resolved_pass_idx, c0_img, c0_w, c0_h,
                                               c0_samples, c0_layout, snap.after_ui.image, false};
                     }
+
+                    // Zero-latency GPU depth preview: render linearized depth directly into the SDR
+                    // target immediately after post_process finishes and BEFORE Panorama UI / console draw!
+                    if (cfg.preview_depth_gpu && !snap.gpu_depth_preview_done &&
+                        g_tracked_depth.image != VK_NULL_HANDLE) {
+                        auto dit = g_images.find(g_tracked_depth.image);
+                        if (dit != g_images.end() && (dit->second.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
+                            VkImageView target_view = pInfo->pColorAttachments[0].imageView;
+                            VkImage target_img = c0_img;
+                            VkFormat target_fmt = c0_fmt;
+                            VkImageLayout target_layout = c0_layout;
+                            VkSampleCountFlagBits target_samples = c0_samples;
+                            if (pInfo->pColorAttachments[0].resolveImageView != VK_NULL_HANDLE) {
+                                auto rvit = g_image_views.find(pInfo->pColorAttachments[0].resolveImageView);
+                                if (rvit != g_image_views.end()) {
+                                    target_view = pInfo->pColorAttachments[0].resolveImageView;
+                                    target_img = rvit->second.image;
+                                    target_fmt = rvit->second.format;
+                                    target_layout = pInfo->pColorAttachments[0].resolveImageLayout;
+                                    target_samples = VK_SAMPLE_COUNT_1_BIT;
+                                }
+                            }
+                            VkPipeline pipe = get_or_create_depth_pipeline_locked(*ds, target_fmt, target_samples);
+                            VkDescriptorSet dset = get_or_create_depth_binding_locked(
+                                *ds, g_tracked_depth.image, g_tracked_depth.format);
+                            if (pipe != VK_NULL_HANDLE && dset != VK_NULL_HANDLE && target_view != VK_NULL_HANDLE) {
+                                EndDepthPreviewJob dj{};
+                                dj.valid = true;
+                                dj.pass_idx = resolved_pass_idx;
+                                dj.target_img = target_img;
+                                dj.target_view = target_view;
+                                dj.target_layout = target_layout;
+                                dj.target_w = ext_w;
+                                dj.target_h = ext_h;
+                                dj.depth_img = g_tracked_depth.image;
+                                dj.depth_fmt = g_tracked_depth.format;
+                                dj.depth_layout = (g_tracked_depth.layout == VK_IMAGE_LAYOUT_UNDEFINED)
+                                                      ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                                      : g_tracked_depth.layout;
+                                dj.pipeline = pipe;
+                                dj.pipe_layout = ds->depth_gpu.pipe_layout;
+                                dj.desc_set = dset;
+
+                                double depth_time = 0.0;
+                                CameraState depth_cam = get_active_render_camera(depth_time);
+                                const float near_z = (depth_cam.near_z > 0.01f) ? depth_cam.near_z : 4.0f;
+                                const float far_z = (depth_cam.far_z > near_z + 1.0f) ? depth_cam.far_z : 10000.0f;
+                                float out_near = cfg.preview_depth_val;
+                                float out_far = cfg.preview_depth_val_max;
+                                if (out_near == 0.0f && out_far == 0.0f) {
+                                    out_near = near_z;
+                                    out_far = far_z;
+                                }
+                                double tan_h = 1.0, tan_v = 1.0;
+                                if (depth_cam.has_proj &&
+                                    std::abs(depth_cam.proj[0][0]) > 1e-4 &&
+                                    std::abs(depth_cam.proj[1][1]) > 1e-4) {
+                                    tan_h = 1.0 / std::abs(depth_cam.proj[0][0]);
+                                    tan_v = 1.0 / std::abs(depth_cam.proj[1][1]);
+                                } else {
+                                    const double fov_rad = depth_cam.fov * (M_PI / 180.0);
+                                    const double aspect = (depth_cam.aspect_ratio > 0.01)
+                                                              ? depth_cam.aspect_ratio
+                                                              : (ext_h > 0 ? static_cast<double>(ext_w) / static_cast<double>(ext_h)
+                                                                           : (16.0 / 9.0));
+                                    tan_h = (aspect / (4.0 / 3.0)) * std::tan(0.5 * fov_rad);
+                                    tan_v = tan_h / aspect;
+                                }
+
+                                dj.pc.near_z = near_z;
+                                dj.pc.far_z = far_z;
+                                dj.pc.normal_near = (g_main_viewport_min_depth >= 0.0f && g_main_viewport_min_depth < 0.99f)
+                                                        ? g_main_viewport_min_depth : 0.0f;
+                                dj.pc.normal_far = (g_main_viewport_max_depth > dj.pc.normal_near + 0.01f &&
+                                                    g_main_viewport_max_depth <= 1.0f)
+                                                       ? g_main_viewport_max_depth : 1.0f;
+                                dj.pc.out_near = out_near;
+                                dj.pc.out_far = out_far;
+                                dj.pc.tan_half_h = static_cast<float>(tan_h);
+                                dj.pc.tan_half_v = static_cast<float>(tan_v);
+                                dj.pc.width = static_cast<float>(ext_w);
+                                dj.pc.height = static_cast<float>(ext_h);
+                                dj.pc.depth_mode = static_cast<int32_t>(cfg.preview_depth_mode);
+                                dj.pc.depth_channels = static_cast<int32_t>(cfg.preview_depth_channels);
+                                dj.pc.is_srgb = is_srgb_format(target_fmt) ? 1 : 0;
+
+                                g_cmd_end_depth_preview[cmd] = dj;
+                                snap.gpu_depth_preview_done = true;
+                            }
+                        }
+                    }
                 } else {
                     if (is_first_ui_pass && pass_cfg.clear_before_ui.enabled && !snap.cleared_before_ui) {
                         snap.cleared_before_ui = true;
@@ -1332,6 +2010,62 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
             }
         } else {
             g_cmd_end_sdr.erase(cmd);
+            g_cmd_end_depth_preview.erase(cmd);
+        }
+
+        // Zero-latency, frame-synced GPU campath overlay right after post_process and BEFORE Panorama UI!
+        // Runs only during live viewing (recording handles drawCampath per-stream in capture_pass_locked).
+        g_cmd_end_campath.erase(cmd);
+        if (is_post_process_pass &&
+            !StreamsManager::instance().is_recording() &&
+            g_campath_draw.enabled &&
+            g_campath.size() > 0 &&
+            (g_tls_vk_frame_tag.frame_id == 0 || g_tls_vk_frame_tag.frame_id != g_last_gpu_campath_frame_id)) {
+            VkImageView target_view = pInfo->pColorAttachments[0].imageView;
+            VkImage target_img = c0_img;
+            VkFormat target_fmt = c0_fmt;
+            VkImageLayout target_layout = c0_layout;
+            VkSampleCountFlagBits target_samples = c0_samples;
+            if (pInfo->pColorAttachments[0].resolveImageView != VK_NULL_HANDLE) {
+                auto rvit = g_image_views.find(pInfo->pColorAttachments[0].resolveImageView);
+                if (rvit != g_image_views.end()) {
+                    target_view = pInfo->pColorAttachments[0].resolveImageView;
+                    target_img = rvit->second.image;
+                    target_fmt = rvit->second.format;
+                    target_layout = pInfo->pColorAttachments[0].resolveImageLayout;
+                    target_samples = VK_SAMPLE_COUNT_1_BIT;
+                }
+            }
+            VkPipeline pipe = get_or_create_campath_pipeline_locked(*ds, target_fmt, target_samples);
+            if (pipe != VK_NULL_HANDLE && target_view != VK_NULL_HANDLE) {
+                double cam_time = 0.0;
+                CameraState cam = get_active_render_camera(cam_time);
+                thread_local std::vector<CampathVertex> s_verts;
+                g_campath_drawer.build_gpu_vertices(static_cast<int>(ext_w), static_cast<int>(ext_h),
+                                                    cam, cam_time, s_verts);
+                const size_t vcount = std::min(s_verts.size(), DeviceState::CampathGpuState::kMaxVertsPerSlot);
+                if (vcount >= 3) {
+                    const size_t slot = ds->campath_gpu.ring_idx++ % DeviceState::CampathGpuState::kRingSlots;
+                    std::memcpy(ds->campath_gpu.vmapped[slot], s_verts.data(), vcount * sizeof(CampathVertex));
+                    EndCampathJob cj{};
+                    cj.valid = true;
+                    cj.target_img = target_img;
+                    cj.target_view = target_view;
+                    cj.target_layout = target_layout;
+                    cj.target_w = ext_w;
+                    cj.target_h = ext_h;
+                    cj.pipeline = pipe;
+                    cj.pipe_layout = ds->campath_gpu.pipe_layout;
+                    cj.vbuf = ds->campath_gpu.vbuf[slot];
+                    cj.vert_count = static_cast<uint32_t>(vcount);
+                    cj.is_srgb = is_srgb_format(target_fmt) ? 1 : 0;
+                    g_cmd_end_campath[cmd] = cj;
+                    g_gpu_campath_drawn_since_present = true;
+                    if (g_tls_vk_frame_tag.frame_id != 0) {
+                        g_last_gpu_campath_frame_id = g_tls_vk_frame_tag.frame_id;
+                    }
+                }
+            }
         }
 
         // Track whether this command buffer is inside the main 3D HDR pass (for viewport minDepth/maxDepth)
@@ -1457,18 +2191,38 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
 
 void VKAPI_CALL my_vkCmdEndRendering(VkCommandBuffer cmd) {
     PFN_vkCmdEndRendering real_fn = nullptr;
+    PFN_vkCmdBeginRendering begin_fn = nullptr;
     PFN_vkCmdPipelineBarrier barrier_fn = nullptr;
     PFN_vkCmdResolveImage resolve_fn = nullptr;
     PFN_vkCmdCopyImage copy_fn = nullptr;
+    PFN_vkCmdBindPipeline bind_pipe_fn = nullptr;
+    PFN_vkCmdBindDescriptorSets bind_ds_fn = nullptr;
+    PFN_vkCmdBindVertexBuffers bind_vb_fn = nullptr;
+    PFN_vkCmdPushConstants push_fn = nullptr;
+    PFN_vkCmdSetViewport vp_fn = nullptr;
+    PFN_vkCmdSetScissor sc_fn = nullptr;
+    PFN_vkCmdDraw draw_fn = nullptr;
     EndSdrSnapJob job{};
+    EndDepthPreviewJob depth_job{};
+    EndCampathJob campath_job{};
+    bool log_gpu_preview = false;
+    bool log_gpu_campath = false;
     {
         std::lock_guard<std::mutex> lk(g_vk_mutex);
         if (!g_devices.empty()) {
             const auto& ds = g_devices.begin()->second;
             real_fn = ds.cmd_end_rendering;
+            begin_fn = ds.cmd_begin_rendering;
             barrier_fn = ds.cmd_pipeline_barrier;
             resolve_fn = ds.cmd_resolve_image;
             copy_fn = ds.cmd_copy_image;
+            bind_pipe_fn = ds.cmd_bind_pipeline;
+            bind_ds_fn = ds.cmd_bind_desc_sets;
+            bind_vb_fn = ds.cmd_bind_vertex_buffers;
+            push_fn = ds.cmd_push_constants;
+            vp_fn = ds.cmd_set_viewport;
+            sc_fn = ds.cmd_set_scissor;
+            draw_fn = ds.cmd_draw;
         }
         g_cmd_in_main_hdr.erase(cmd);
         auto it = g_cmd_end_sdr.find(cmd);
@@ -1481,12 +2235,216 @@ void VKAPI_CALL my_vkCmdEndRendering(VkCommandBuffer cmd) {
                 else ps.after_ui_ready = true;
             }
         }
+        auto dit = g_cmd_end_depth_preview.find(cmd);
+        if (dit != g_cmd_end_depth_preview.end()) {
+            depth_job = dit->second;
+            g_cmd_end_depth_preview.erase(dit);
+            if (!g_gpu_depth_preview_logged) {
+                g_gpu_depth_preview_logged = true;
+                log_gpu_preview = true;
+            }
+        }
+        auto cit = g_cmd_end_campath.find(cmd);
+        if (cit != g_cmd_end_campath.end()) {
+            campath_job = cit->second;
+            g_cmd_end_campath.erase(cit);
+            if (!g_gpu_campath_logged) {
+                g_gpu_campath_logged = true;
+                log_gpu_campath = true;
+            }
+        }
     }
     if (real_fn) real_fn(cmd);
 
     if (job.dst_img != VK_NULL_HANDLE) {
         emit_color_snapshot(cmd, barrier_fn, resolve_fn, copy_fn,
                             job.src_img, job.layout, job.samples, job.dst_img, job.w, job.h);
+    }
+
+    if (depth_job.valid && begin_fn && real_fn && barrier_fn && bind_pipe_fn &&
+        bind_ds_fn && push_fn && vp_fn && sc_fn && draw_fn) {
+        const VkImageAspectFlags d_aspect = is_depth_stencil_format(depth_job.depth_fmt)
+                                                ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                                                : VK_IMAGE_ASPECT_DEPTH_BIT;
+        const bool need_d_transition = (depth_job.depth_layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+
+        VkImageMemoryBarrier pre[2]{};
+        pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        pre[0].oldLayout = depth_job.depth_layout;
+        pre[0].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre[0].image = depth_job.depth_img;
+        pre[0].subresourceRange = {d_aspect, 0, 1, 0, 1};
+        pre[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        pre[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+        pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        pre[1].oldLayout = depth_job.target_layout;
+        pre[1].newLayout = depth_job.target_layout;
+        pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre[1].image = depth_job.target_img;
+        pre[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        pre[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        pre[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        barrier_fn(cmd,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   0, 0, nullptr, 0, nullptr, 2, pre);
+
+        VkRenderingAttachmentInfo color_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color_att.imageView = depth_job.target_view;
+        color_att.imageLayout = depth_job.target_layout;
+        color_att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {depth_job.target_w, depth_job.target_h}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &color_att;
+
+        begin_fn(cmd, &ri);
+        bind_pipe_fn(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_job.pipeline);
+
+        VkViewport vp{};
+        vp.x = 0.0f;
+        vp.y = 0.0f;
+        vp.width = static_cast<float>(depth_job.target_w);
+        vp.height = static_cast<float>(depth_job.target_h);
+        vp.minDepth = 0.0f;
+        vp.maxDepth = 1.0f;
+        vp_fn(cmd, 0, 1, &vp);
+
+        VkRect2D sc{{0, 0}, {depth_job.target_w, depth_job.target_h}};
+        sc_fn(cmd, 0, 1, &sc);
+
+        bind_ds_fn(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_job.pipe_layout, 0, 1, &depth_job.desc_set, 0, nullptr);
+        push_fn(cmd, depth_job.pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                sizeof(DepthPreviewPushConstants), &depth_job.pc);
+        draw_fn(cmd, 3, 1, 0, 0);
+        real_fn(cmd);
+
+        VkImageMemoryBarrier post[2]{};
+        uint32_t post_cnt = 0;
+        post[post_cnt].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        post[post_cnt].oldLayout = depth_job.target_layout;
+        post[post_cnt].newLayout = depth_job.target_layout;
+        post[post_cnt].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post[post_cnt].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post[post_cnt].image = depth_job.target_img;
+        post[post_cnt].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        post[post_cnt].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        post[post_cnt].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        ++post_cnt;
+
+        if (need_d_transition) {
+            post[post_cnt].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            post[post_cnt].oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            post[post_cnt].newLayout = depth_job.depth_layout;
+            post[post_cnt].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            post[post_cnt].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            post[post_cnt].image = depth_job.depth_img;
+            post[post_cnt].subresourceRange = {d_aspect, 0, 1, 0, 1};
+            post[post_cnt].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            post[post_cnt].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                           VK_ACCESS_SHADER_READ_BIT;
+            ++post_cnt;
+        }
+
+        barrier_fn(cmd,
+                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                   0, 0, nullptr, 0, nullptr, post_cnt, post);
+
+        if (log_gpu_preview) {
+            console::log_info("GPU depth preview active (before Panorama UI): %ux%u d_img=%p fmt=%d srgb=%d vpD=[%.4f,%.4f]\n",
+                              depth_job.target_w, depth_job.target_h,
+                              reinterpret_cast<void*>(depth_job.depth_img),
+                              static_cast<int>(depth_job.depth_fmt),
+                              depth_job.pc.is_srgb,
+                              depth_job.pc.normal_near, depth_job.pc.normal_far);
+        }
+    }
+
+    if (campath_job.valid && begin_fn && real_fn && barrier_fn && bind_pipe_fn &&
+        bind_vb_fn && push_fn && vp_fn && sc_fn && draw_fn) {
+        VkImageMemoryBarrier pre{};
+        pre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        pre.oldLayout = campath_job.target_layout;
+        pre.newLayout = campath_job.target_layout;
+        pre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre.image = campath_job.target_img;
+        pre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        pre.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        pre.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        barrier_fn(cmd,
+                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   0, 0, nullptr, 0, nullptr, 1, &pre);
+
+        VkRenderingAttachmentInfo color_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color_att.imageView = campath_job.target_view;
+        color_att.imageLayout = campath_job.target_layout;
+        color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {campath_job.target_w, campath_job.target_h}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &color_att;
+
+        begin_fn(cmd, &ri);
+        bind_pipe_fn(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, campath_job.pipeline);
+
+        VkViewport vp{};
+        vp.x = 0.0f;
+        vp.y = 0.0f;
+        vp.width = static_cast<float>(campath_job.target_w);
+        vp.height = static_cast<float>(campath_job.target_h);
+        vp.minDepth = 0.0f;
+        vp.maxDepth = 1.0f;
+        vp_fn(cmd, 0, 1, &vp);
+
+        VkRect2D sc{{0, 0}, {campath_job.target_w, campath_job.target_h}};
+        sc_fn(cmd, 0, 1, &sc);
+
+        VkDeviceSize vb_off = 0;
+        bind_vb_fn(cmd, 0, 1, &campath_job.vbuf, &vb_off);
+        push_fn(cmd, campath_job.pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                sizeof(int32_t), &campath_job.is_srgb);
+        draw_fn(cmd, campath_job.vert_count, 1, 0, 0);
+        real_fn(cmd);
+
+        VkImageMemoryBarrier post{};
+        post.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        post.oldLayout = campath_job.target_layout;
+        post.newLayout = campath_job.target_layout;
+        post.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post.image = campath_job.target_img;
+        post.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        post.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        post.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+
+        barrier_fn(cmd,
+                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                   0, 0, nullptr, 0, nullptr, 1, &post);
+
+        if (log_gpu_campath) {
+            console::log_info("GPU campath overlay active (before Panorama UI): %ux%u verts=%u srgb=%d\n",
+                              campath_job.target_w, campath_job.target_h,
+                              campath_job.vert_count, campath_job.is_srgb);
+        }
     }
 }
 
@@ -1497,7 +2455,7 @@ void record_viewport_locked(VkCommandBuffer cmd, uint32_t viewportCount, const V
     const bool in_hdr = (it != g_cmd_in_main_hdr.end() && it->second);
     if (g_debug_frame_budget.load(std::memory_order_relaxed) > 0 && vp.width >= 320.0f) {
         console::log_info("[VKDBG tid=%ld pass=%d] SetViewport inHdr=%d %.0fx%.0f depth=[%.6f, %.6f]\n",
-                          static_cast<long>(syscall(SYS_gettid)), g_tls_vk_pass_idx,
+                          static_cast<long>(syscall(SYS_gettid)), g_tls_vk_frame_tag.pass_idx,
                           in_hdr ? 1 : 0, vp.width, std::abs(vp.height), vp.minDepth, vp.maxDepth);
     }
     if (in_hdr && vp.width >= 320.0f && std::abs(vp.height) >= 240.0f &&
@@ -1761,31 +2719,57 @@ void vulkan_streams_on_level_init() {
     vk_hook::g_main_viewport_min_depth = 0.0f;
     vk_hook::g_main_viewport_max_depth = 1.0f;
     vk_hook::g_main_viewport_logged = false;
+    if (vk_hook::is_vk_debug_enabled()) {
+        vk_hook::g_debug_frame_budget.store(3, std::memory_order_relaxed);
+    }
 }
 
 int vulkan_streams_get_engine_pass_idx() {
     return vk_hook::g_engine_active_pass_idx.load(std::memory_order_acquire);
 }
 
+void vulkan_streams_set_engine_camera(const CameraState& cam, double cur_time) {
+    std::lock_guard<std::mutex> lk(vk_hook::g_stream_tag_mutex);
+    vk_hook::g_engine_cam_snap = cam;
+    vk_hook::g_engine_cam_time = cur_time;
+    vk_hook::g_engine_has_cam = true;
+    ++vk_hook::g_engine_cam_frame_id;
+}
+
 void vulkan_streams_tag_command_stream(void* cmd_stream, int pass_idx) {
-    if (!cmd_stream || pass_idx < 0) return;
+    if (!cmd_stream) return;
     std::lock_guard<std::mutex> lk(vk_hook::g_stream_tag_mutex);
-    vk_hook::g_stream_to_pass[cmd_stream] = pass_idx;
+    if (vk_hook::g_stream_to_tag.size() > 4096) {
+        vk_hook::g_stream_to_tag.clear();
+    }
+    vk_hook::TaggedStreamEntry entry{};
+    entry.tag.pass_idx = pass_idx;
+    entry.tag.has_cam = vk_hook::g_engine_has_cam;
+    entry.tag.cam = vk_hook::g_engine_cam_snap;
+    entry.tag.cur_time = vk_hook::g_engine_cam_time;
+    entry.tag.frame_id = vk_hook::g_engine_cam_frame_id;
+    vk_hook::g_stream_to_tag[cmd_stream] = entry;
 }
 
-int vulkan_streams_consume_command_stream(void* cmd_stream) {
-    if (!cmd_stream) return -1;
+FrameCameraTag vulkan_streams_consume_command_stream(void* cmd_stream) {
+    FrameCameraTag out{};
+    if (!cmd_stream) return out;
     std::lock_guard<std::mutex> lk(vk_hook::g_stream_tag_mutex);
-    auto it = vk_hook::g_stream_to_pass.find(cmd_stream);
-    if (it == vk_hook::g_stream_to_pass.end()) return -1;
-    int p = it->second;
-    vk_hook::g_stream_to_pass.erase(it);
-    return p;
+    auto it = vk_hook::g_stream_to_tag.find(cmd_stream);
+    if (it == vk_hook::g_stream_to_tag.end()) return out;
+    out = it->second.tag;
+    vk_hook::g_stream_to_tag.erase(it);
+    if (out.has_cam) {
+        vk_hook::g_render_last_cam = out.cam;
+        vk_hook::g_render_last_time = out.cur_time;
+        vk_hook::g_render_has_cam = true;
+    }
+    return out;
 }
 
-int vulkan_streams_swap_tls_pass_idx(int new_pass_idx) {
-    int prev = vk_hook::g_tls_vk_pass_idx;
-    vk_hook::g_tls_vk_pass_idx = new_pass_idx;
+FrameCameraTag vulkan_streams_swap_tls_frame_tag(const FrameCameraTag& new_tag) {
+    FrameCameraTag prev = vk_hook::g_tls_vk_frame_tag;
+    vk_hook::g_tls_vk_frame_tag = new_tag;
     return prev;
 }
 
@@ -2221,6 +3205,7 @@ void StreamsManager::capture_pass_locked(size_t pass_index,
     bool before_ui_ready = false;
     bool after_ui_ready = false;
     bool depth_snap_ready = false;
+    bool gpu_depth_preview_done = false;
     float vp_min_d = 0.0f;
     float vp_max_d = 1.0f;
     {
@@ -2233,6 +3218,7 @@ void StreamsManager::capture_pass_locked(size_t pass_index,
             before_ui_ready = ps.before_ui_ready;
             after_ui_ready = ps.after_ui_ready;
             depth_snap_ready = ps.depth_ready;
+            gpu_depth_preview_done = ps.gpu_depth_preview_done;
         }
         td = vk_hook::g_tracked_depth;
         if (td.image == VK_NULL_HANDLE) {
@@ -2250,6 +3236,18 @@ void StreamsManager::capture_pass_locked(size_t pass_index,
         }
         vp_min_d = vk_hook::g_main_viewport_min_depth;
         vp_max_d = vk_hook::g_main_viewport_max_depth;
+    }
+
+    // Fast path: in live preview-only mode, if our zero-latency GPU depth shader already rendered
+    // linearized depth directly into the SDR target before Panorama UI, skip ALL CPU readback/upload!
+    if (!recording_.load(std::memory_order_acquire) && pass.is_preview) {
+        if (gpu_depth_preview_done) {
+            return;
+        }
+        // In main menu / loading screens before any 3D depth pass has run, never overwrite UI with stale fallback depth
+        if (td.priority < 2) {
+            return;
+        }
     }
 
     const bool log_this = !pass.logged_first_frame;
@@ -2277,9 +3275,11 @@ void StreamsManager::capture_pass_locked(size_t pass_index,
             resample_rgba8_bilinear(raw.data(), src_w, src_h, buf->data, out_width, out_height);
         }
         if (pass.pass_settings.do_campath_draw && g_campath_draw.enabled) {
+            double cam_time = 0.0;
+            CameraState cam = vk_hook::get_active_render_camera(cam_time);
             g_campath_drawer.draw_overlay(buf->data.data(), static_cast<int>(out_width),
                                           static_cast<int>(out_height), buf->desc.pitch, src_bgra,
-                                          g_last_camera, g_mirv_time.get_time());
+                                          cam, cam_time);
         }
         return buf;
     };
@@ -2433,28 +3433,10 @@ void StreamsManager::capture_pass_locked(size_t pass_index,
                     vis_bytes = exr_vis.data.size();
                 }
                 if (vis_ptr && vis_bytes > 0) {
-                    if (!present_bgra || is_console_visible()) {
+                    if (!present_bgra) {
                         rgba_tmp.assign(vis_ptr, vis_ptr + vis_bytes);
-                        if (!present_bgra) {
-                            for (size_t p = 0; p + 3 < rgba_tmp.size(); p += 4) {
-                                std::swap(rgba_tmp[p + 0], rgba_tmp[p + 2]);
-                            }
-                        }
-                        // Keep the Panorama console legible when open while still showing live depth updates.
-                        if (is_console_visible()) {
-                            std::vector<uint8_t> ui_raw;
-                            if (readback_vk_image(device, phys_dev, queue, queue_family,
-                                                  present_sc_img, present_sc_fmt, VK_IMAGE_ASPECT_COLOR_BIT,
-                                                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                                                  out_width, out_height, 4, ui_raw) &&
-                                ui_raw.size() == rgba_tmp.size()) {
-                                for (size_t p = 0; p + 3 < rgba_tmp.size(); p += 4) {
-                                    rgba_tmp[p + 0] = static_cast<uint8_t>((rgba_tmp[p + 0] * 115 + ui_raw[p + 0] * 140) >> 8);
-                                    rgba_tmp[p + 1] = static_cast<uint8_t>((rgba_tmp[p + 1] * 115 + ui_raw[p + 1] * 140) >> 8);
-                                    rgba_tmp[p + 2] = static_cast<uint8_t>((rgba_tmp[p + 2] * 115 + ui_raw[p + 2] * 140) >> 8);
-                                    rgba_tmp[p + 3] = 255;
-                                }
-                            }
+                        for (size_t p = 0; p + 3 < rgba_tmp.size(); p += 4) {
+                            std::swap(rgba_tmp[p + 0], rgba_tmp[p + 2]);
                         }
                         vis_ptr = rgba_tmp.data();
                     }
@@ -2462,7 +3444,7 @@ void StreamsManager::capture_pass_locked(size_t pass_index,
                                                  present_sc_img, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                                                  out_width, out_height, vis_ptr, vis_bytes);
                     if (log_this) {
-                        console::log_info("Pass %zu Depth preview upload %s (%ux%u)\n",
+                        console::log_info("Pass %zu Depth preview CPU fallback upload %s (%ux%u)\n",
                                           pass_index, up_ok ? "OK" : "FAILED", out_width, out_height);
                     }
                 }
@@ -2508,15 +3490,27 @@ bool StreamsManager::on_vulkan_present(VkDevice device, VkPhysicalDevice phys_de
 
     const bool is_bgra = vk_hook::is_bgra_format(swapchain_format);
 
-    // 1. If campath drawing is enabled (and not recording), render 3D campath overlay onto swapchain
-    if (!recording_.load(std::memory_order_acquire) && g_campath_draw.enabled && frame_passes_.empty()) {
+    bool gpu_campath_done = false;
+    {
+        std::lock_guard<std::mutex> vlk(vk_hook::g_vk_mutex);
+        gpu_campath_done = vk_hook::g_gpu_campath_drawn_since_present;
+        vk_hook::g_gpu_campath_drawn_since_present = false;
+    }
+
+    // 1. If campath drawing is enabled (and not recording), the zero-latency GPU pass in
+    //    my_vkCmdEndRendering already rendered it right after post_process and BEFORE Panorama UI.
+    //    Only run the CPU fallback if the GPU pass did not execute this frame (e.g. unsupported format).
+    if (!recording_.load(std::memory_order_acquire) && g_campath_draw.enabled &&
+        g_campath.size() > 0 && frame_passes_.empty() && !gpu_campath_done) {
         std::vector<uint8_t> raw;
         if (readback_vk_image(device, phys_dev, queue, queue_family,
                               swapchain_image, swapchain_format, VK_IMAGE_ASPECT_COLOR_BIT,
                               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, width, height, 4, raw)) {
+            double cam_time = 0.0;
+            CameraState cam = vk_hook::get_active_render_camera(cam_time);
             g_campath_drawer.draw_overlay(raw.data(), static_cast<int>(width), static_cast<int>(height),
                                           static_cast<size_t>(width) * 4, is_bgra,
-                                          g_last_camera, g_mirv_time.get_time());
+                                          cam, cam_time);
             upload_vk_image(device, phys_dev, queue, queue_family,
                             swapchain_image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                             width, height, raw.data(), raw.size());
@@ -2750,8 +3744,19 @@ bool StreamsManager::record_start(bool preview_only) {
                 std::vector<vk_hook::PassConfig> vk_cfgs(1);
                 vk_cfgs[0].pass_settings = ap.pass_settings;
                 vk_cfgs[0].need_depth = ap.has_depth;
+                if (ap.has_depth) {
+                    vk_cfgs[0].preview_depth_gpu = true;
+                    vk_cfgs[0].preview_depth_mode = it->second.depth_mode;
+                    vk_cfgs[0].preview_depth_channels = it->second.depth_channels;
+                    vk_cfgs[0].preview_depth_val = it->second.depth_val;
+                    vk_cfgs[0].preview_depth_val_max = it->second.depth_val_max;
+                }
                 std::lock_guard<std::mutex> vlk(vk_hook::g_vk_mutex);
+                vk_hook::g_gpu_depth_preview_logged = false;
                 vk_hook::set_pass_configs_locked(std::move(vk_cfgs));
+            }
+            if (vk_hook::is_vk_debug_enabled()) {
+                vk_hook::g_debug_frame_budget.store(2, std::memory_order_relaxed);
             }
             vk_hook::g_engine_active_pass_idx.store(0, std::memory_order_release);
             frame_passes_.push_back(std::move(ap));
@@ -2794,10 +3799,11 @@ void StreamsManager::record_end(bool preview_only) {
         vk_hook::g_pass_configs.clear();
         vk_hook::reset_pass_frame_flags_locked();
         vk_hook::g_cmd_end_sdr.clear();
+        vk_hook::g_cmd_end_depth_preview.clear();
     }
     {
         std::lock_guard<std::mutex> slk(vk_hook::g_stream_tag_mutex);
-        vk_hook::g_stream_to_pass.clear();
+        vk_hook::g_stream_to_tag.clear();
     }
 
     // Run after_commands when shutting down a live preview pass
@@ -3001,6 +4007,16 @@ void StreamsManager::console_add(const CommandArgs& args) {
         arg0, arg0);
 }
 
+std::vector<std::string> StreamsManager::list_stream_names() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    std::vector<std::string> names;
+    names.reserve(streams_.size());
+    for (const auto& kv : streams_) {
+        names.push_back(kv.first);
+    }
+    return names;
+}
+
 void StreamsManager::console_edit(const CommandArgs& args) {
     const int argc = args.argc();
     const char* arg0 = args.argv(0);
@@ -3010,171 +4026,310 @@ void StreamsManager::console_edit(const CommandArgs& args) {
     }
 
     const char* name = args.argv(1);
-    auto it = streams_.find(name);
-    if (it == streams_.end()) {
-        console::warning("AFXERROR: No stream named \"%s\" exists.\n", name);
+    bool trigger_preview_restart = false;
+
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        auto it = streams_.find(name);
+        if (it == streams_.end()) {
+            console::warning("AFXERROR: No stream named \"%s\" exists.\n", name);
+            return;
+        }
+
+        StreamSettings& st = it->second;
+        const bool update_preview = (!recording_.load(std::memory_order_acquire) && iequals(preview_name_, name));
+
+        if (argc >= 3) {
+            const char* opt = args.argv(2);
+            if (iequals(opt, "record")) {
+                if (argc >= 4) { st.record = std::atoi(args.argv(3)) != 0; return; }
+                console::message("%s %s record 0|1 - Whether to record (1) or not (0).\nCurrent value: %d\n",
+                                 arg0, name, st.record ? 1 : 0);
+                return;
+            } else if (iequals(opt, "settings")) {
+                if (argc >= 4) {
+                    auto s = RecordingSettingsManager::instance().get_by_name(args.argv(3));
+                    if (!s) { console::warning("AFXERROR: There is no recording setting named %s.\n", args.argv(3)); return; }
+                    st.recording_settings = std::move(s);
+                    trigger_preview_restart = update_preview;
+                } else {
+                    console::message("%s %s settings <name> - Set recording settings to use from mirv_streams settings.\nCurrent value: %s\n",
+                                     arg0, name,
+                                     st.recording_settings ? st.recording_settings->name().c_str() : "(none)");
+                    return;
+                }
+            } else if (iequals(opt, "capture")) {
+                if (argc >= 4) {
+                    if (iequals(args.argv(3), "beforePresent") || iequals(args.argv(3), "normal")) {
+                        st.capture_point = StreamCapturePoint::Normal;
+                    } else if (iequals(args.argv(3), "beforeUi")) {
+                        st.capture_point = StreamCapturePoint::BeforeUi;
+                    } else {
+                        console::warning("AFXERROR: Expected beforePresent|beforeUi.\n");
+                        return;
+                    }
+                    trigger_preview_restart = update_preview;
+                } else {
+                    console::message(
+                        "%s %s capture beforePresent|beforeUi\n"
+                        "\tbeforePresent - Capture the game presents on screen.\n"
+                        "\tbeforeUi - Capture before Panorama UI is drawn.\n"
+                        "Current value: %s\n",
+                        arg0, name,
+                        st.capture_point == StreamCapturePoint::BeforeUi ? "beforeUi" : "beforePresent");
+                    return;
+                }
+            } else if (iequals(opt, "captureType")) {
+                if (argc >= 4) {
+                    const char* v = args.argv(3);
+                    if (iequals(v, "rgb") || iequals(v, "rgba") || iequals(v, "normal")) st.capture_type = StreamCaptureType::Normal;
+                    else if (iequals(v, "depth24")) st.capture_type = StreamCaptureType::Depth24;
+                    else if (iequals(v, "depth24ZIP")) st.capture_type = StreamCaptureType::Depth24ZIP;
+                    else if (iequals(v, "depthF")) st.capture_type = StreamCaptureType::DepthF;
+                    else if (iequals(v, "depthFZIP")) st.capture_type = StreamCaptureType::DepthFZIP;
+                    else if (iequals(v, "depthRgb")) st.capture_type = StreamCaptureType::DepthRgb;
+                    else if (iequals(v, "alpha")) st.capture_type = StreamCaptureType::Alpha;
+                    else { console::warning("AFXERROR: Invalid captureType %s.\n", v); return; }
+                    trigger_preview_restart = update_preview;
+                } else {
+                    const char* cur = "rgb";
+                    switch (st.capture_type) {
+                        case StreamCaptureType::Normal: cur = "rgb"; break;
+                        case StreamCaptureType::DepthRgb: cur = "depthRgb"; break;
+                        case StreamCaptureType::Depth24: cur = "depth24"; break;
+                        case StreamCaptureType::Depth24ZIP: cur = "depth24ZIP"; break;
+                        case StreamCaptureType::DepthF: cur = "depthF"; break;
+                        case StreamCaptureType::DepthFZIP: cur = "depthFZIP"; break;
+                        case StreamCaptureType::Alpha: cur = "alpha"; break;
+                    }
+                    console::message(
+                        "%s %s captureType rgb|rgba|depthRgb|depth24|depth24ZIP|depthF|depthFZIP|alpha\n"
+                        "\trgb - 3 channels (RGB).\n"
+                        "\trgba - 4 channels (RGBA).\n"
+                        "\tdepthRgb - Capture depth with 3 channels (RGB).\n"
+                        "\tdepth24 - Capture depth to normalized OpenEXR.\n"
+                        "\tdepth24ZIP - Capture depth to ZIP-compressed normalized OpenEXR.\n"
+                        "\tdepthF - Capture depth with 1 float channel to OpenEXR.\n"
+                        "\tdepthFZIP - Capture depth with 1 float channel to ZIP-compressed OpenEXR.\n"
+                        "\talpha - Capture single alpha channel.\n"
+                        "Current value: %s\n",
+                        arg0, name, cur);
+                    return;
+                }
+            } else if (iequals(opt, "depthMode")) {
+                if (argc >= 4) {
+                    const char* v = args.argv(3);
+                    if (iequals(v, "inverse")) st.depth_mode = StreamDepthMode::Inverse;
+                    else if (iequals(v, "linear")) st.depth_mode = StreamDepthMode::Linear;
+                    else if (iequals(v, "logE") || iequals(v, "log")) st.depth_mode = StreamDepthMode::LogE;
+                    else if (iequals(v, "pyramidalLinear")) st.depth_mode = StreamDepthMode::PyramidalLinear;
+                    else if (iequals(v, "pyramidalLogE") || iequals(v, "pyramidalLog")) st.depth_mode = StreamDepthMode::PyramidalLogE;
+                    else { console::warning("AFXERROR: Invalid depthMode %s.\n", v); return; }
+                    trigger_preview_restart = update_preview;
+                } else {
+                    const char* cur = "inverse";
+                    switch (st.depth_mode) {
+                        case StreamDepthMode::Inverse: cur = "inverse"; break;
+                        case StreamDepthMode::Linear: cur = "linear"; break;
+                        case StreamDepthMode::LogE: cur = "logE"; break;
+                        case StreamDepthMode::PyramidalLinear: cur = "pyramidalLinear"; break;
+                        case StreamDepthMode::PyramidalLogE: cur = "pyramidalLogE"; break;
+                    }
+                    console::message(
+                        "%s %s depthMode inverse|linear|logE|pyramidalLinear|pyramidalLogE\n"
+                        "\tinverse - Inversed like the game uses.\n"
+                        "\tlinear - Linear depth with spherical correction.\n"
+                        "\tlogE - Logarithmic depth with spherical correction.\n"
+                        "\tpyramidalLinear - Linear depth without spherical correction.\n"
+                        "\tpyramidalLogE - Logarithmic depth without spherical correction.\n"
+                        "Current value: %s\n",
+                        arg0, name, cur);
+                    return;
+                }
+            } else if (iequals(opt, "depthChannels")) {
+                if (argc >= 4) {
+                    const char* v = args.argv(3);
+                    if (iequals(v, "gray")) st.depth_channels = StreamDepthChannels::Gray;
+                    else if (iequals(v, "splitRgb") || iequals(v, "rgb")) st.depth_channels = StreamDepthChannels::Rgb;
+                    else if (iequals(v, "dithered")) st.depth_channels = StreamDepthChannels::Dithered;
+                    else { console::warning("AFXERROR: Invalid depthChannels %s.\n", v); return; }
+                    trigger_preview_restart = update_preview;
+                } else {
+                    const char* cur = "gray";
+                    switch (st.depth_channels) {
+                        case StreamDepthChannels::Gray: cur = "gray"; break;
+                        case StreamDepthChannels::Rgb: cur = "splitRgb"; break;
+                        case StreamDepthChannels::Dithered: cur = "dithered"; break;
+                    }
+                    console::message(
+                        "%s %s depthChannels gray|splitRgb|dithered\n"
+                        "\tgray - Set all 3 channels (RGB) to the same depth value.\n"
+                        "\tsplitRgb - Encode depth into 3 channels (RGB).\n"
+                        "\tdithered - Dither the depth value into 3 channels (RGB).\n"
+                        "Current value: %s\n",
+                        arg0, name, cur);
+                    return;
+                }
+            } else if (iequals(opt, "depthVal")) {
+                if (argc >= 4) {
+                    st.depth_val = static_cast<float>(std::atof(args.argv(3)));
+                    trigger_preview_restart = update_preview;
+                } else {
+                    console::message("%s %s depthVal <fValue>\nCurrent value: %f\n", arg0, name, st.depth_val);
+                    return;
+                }
+            } else if (iequals(opt, "depthValMax")) {
+                if (argc >= 4) {
+                    st.depth_val_max = static_cast<float>(std::atof(args.argv(3)));
+                    trigger_preview_restart = update_preview;
+                } else {
+                    console::message("%s %s depthValMax <fValue>\nCurrent value: %f\n", arg0, name, st.depth_val_max);
+                    return;
+                }
+            } else if (iequals(opt, "depthCompositeSmoke")) {
+                if (argc >= 4) {
+                    st.depth_composite_smoke = std::atoi(args.argv(3)) != 0;
+                    trigger_preview_restart = update_preview;
+                } else {
+                    console::message("%s %s depthCompositeSmoke 0|1 - Whether to composite smoke depth (1) or not (0).\nCurrent value: %d\n",
+                                     arg0, name, st.depth_composite_smoke ? 1 : 0);
+                    return;
+                }
+            } else if (iequals(opt, "autoForceFullResSmoke")) {
+                if (argc >= 4) {
+                    st.auto_force_full_res_smoke = std::atoi(args.argv(3)) != 0;
+                    trigger_preview_restart = update_preview;
+                } else {
+                    console::message("%s %s autoForceFullResSmoke 0|1\nCurrent value: %d\n",
+                                     arg0, name, st.auto_force_full_res_smoke ? 1 : 0);
+                    return;
+                }
+            } else if (iequals(opt, "clear")) {
+                if (argc == 4 && iequals(args.argv(3), "default")) {
+                    st.pass.clear.enabled = false;
+                    trigger_preview_restart = update_preview;
+                } else if (argc >= 7) {
+                    st.pass.clear.enabled = true;
+                    st.pass.clear.rgba[0] = static_cast<float>(std::atof(args.argv(3)));
+                    st.pass.clear.rgba[1] = static_cast<float>(std::atof(args.argv(4)));
+                    st.pass.clear.rgba[2] = static_cast<float>(std::atof(args.argv(5)));
+                    st.pass.clear.rgba[3] = static_cast<float>(std::atof(args.argv(6)));
+                    trigger_preview_restart = update_preview;
+                } else {
+                    console::message(
+                        "%s %s clear default|(<fRed> <fGreen> <fBlue> <fAlpha>) - Override main render target clear color ([0.0, 1.0]).\n",
+                        arg0, name);
+                    if (!st.pass.clear.enabled) {
+                        console::message("Current value: default\n");
+                    } else {
+                        console::message("Current value: %f %f %f %f\n",
+                                         st.pass.clear.rgba[0], st.pass.clear.rgba[1],
+                                         st.pass.clear.rgba[2], st.pass.clear.rgba[3]);
+                    }
+                    return;
+                }
+            } else if (iequals(opt, "clearBeforeUI")) {
+                if (argc == 4 && iequals(args.argv(3), "none")) {
+                    st.pass.clear_before_ui.enabled = false;
+                    trigger_preview_restart = update_preview;
+                } else if (argc >= 7) {
+                    st.pass.clear_before_ui.enabled = true;
+                    st.pass.clear_before_ui.rgba[0] = static_cast<float>(std::atof(args.argv(3)));
+                    st.pass.clear_before_ui.rgba[1] = static_cast<float>(std::atof(args.argv(4)));
+                    st.pass.clear_before_ui.rgba[2] = static_cast<float>(std::atof(args.argv(5)));
+                    st.pass.clear_before_ui.rgba[3] = static_cast<float>(std::atof(args.argv(6)));
+                    trigger_preview_restart = update_preview;
+                } else {
+                    console::message(
+                        "%s %s clearBeforeUI none|(<fRed> <fGreen> <fBlue> <fAlpha>) - Clear color before Panorama UI ([0.0, 1.0]).\n",
+                        arg0, name);
+                    if (!st.pass.clear_before_ui.enabled) {
+                        console::message("Current value: none\n");
+                    } else {
+                        console::message("Current value: %f %f %f %f\n",
+                                         st.pass.clear_before_ui.rgba[0], st.pass.clear_before_ui.rgba[1],
+                                         st.pass.clear_before_ui.rgba[2], st.pass.clear_before_ui.rgba[3]);
+                    }
+                    return;
+                }
+            } else if (iequals(opt, "beforeCommands")) {
+                SubCommandArgs sub(args, 3);
+                edit_commands_subcmd(st.before_commands, sub);
+                trigger_preview_restart = update_preview;
+            } else if (iequals(opt, "afterCommands")) {
+                SubCommandArgs sub(args, 3);
+                edit_commands_subcmd(st.after_commands, sub);
+                trigger_preview_restart = update_preview;
+            } else if (iequals(opt, "actionFilter")) {
+                SubCommandArgs sub(args, 3);
+                auto copy = st.pass.action_filter
+                    ? std::make_shared<SceneActionFilterList>(*st.pass.action_filter)
+                    : std::make_shared<SceneActionFilterList>();
+                if (copy->console(sub)) {
+                    st.pass.action_filter = std::move(copy);
+                    trigger_preview_restart = update_preview;
+                }
+            } else if (iequals(opt, "viewModelAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.view_model_action, sub); st.pass.sync_flags_from_actions(); trigger_preview_restart = update_preview; }
+            else if (iequals(opt, "particlesAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.particles_action, sub); st.pass.sync_flags_from_actions(); trigger_preview_restart = update_preview; }
+            else if (iequals(opt, "firstPersonLegsAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.first_person_legs_action, sub); st.pass.sync_flags_from_actions(); trigger_preview_restart = update_preview; }
+            else if (iequals(opt, "shellsAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.shells_action, sub); st.pass.sync_flags_from_actions(); trigger_preview_restart = update_preview; }
+            else if (iequals(opt, "weaponsAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.weapons_action, sub); st.pass.sync_flags_from_actions(); trigger_preview_restart = update_preview; }
+            else if (iequals(opt, "playersAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.players_action, sub); st.pass.sync_flags_from_actions(); trigger_preview_restart = update_preview; }
+            else if (iequals(opt, "worldAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.world_action, sub); st.pass.sync_flags_from_actions(); trigger_preview_restart = update_preview; }
+            else if (iequals(opt, "skyAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.sky_action, sub); st.pass.sync_flags_from_actions(); trigger_preview_restart = update_preview; }
+            else if (iequals(opt, "smokeAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.smoke_action, sub); st.pass.sync_flags_from_actions(); trigger_preview_restart = update_preview; }
+            else if (iequals(opt, "overlaysAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.overlays_action, sub); st.pass.sync_flags_from_actions(); trigger_preview_restart = update_preview; }
+            else if (iequals(opt, "scopeAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.scope_action, sub); st.pass.sync_flags_from_actions(); trigger_preview_restart = update_preview; }
+            else if (iequals(opt, "drawCampath")) {
+                if (argc >= 4) {
+                    st.pass.do_campath_draw = std::atoi(args.argv(3)) != 0;
+                    trigger_preview_restart = update_preview;
+                } else {
+                    console::message("%s %s drawCampath 0|1\nCurrent value: %d\n", arg0, name, st.pass.do_campath_draw ? 1 : 0);
+                    return;
+                }
+            } else {
+                goto print_all_options;
+            }
+            goto finish_edit;
+        }
+
+    print_all_options:
+        // Exact 1-to-1 per-line help output matching HLAE AfxHookSource2
+        console::message("%s %s record [...] - Whether to record.\n", arg0, name);
+        console::message("%s %s capture [...] - When to capture.\n", arg0, name);
+        console::message("%s %s settings [...] - Output settings to use.\n", arg0, name);
+        console::message("%s %s captureType [...] - The type of capture.\n", arg0, name);
+        console::message("%s %s depthCompositeSmoke [...] - If depth capture whether or not to composite smoke.\n", arg0, name);
+        console::message("%s %s depthVal [...] - Minimum depth value.\n", arg0, name);
+        console::message("%s %s depthValMax [...] - Maximum depth value.\n", arg0, name);
+        console::message("%s %s depthChannels [...] - How to transform depth into color channels.\n", arg0, name);
+        console::message("%s %s depthMode [...] - How to transform the depth view.\n", arg0, name);
+        console::message("%s %s clear [...] - Override main render target clear (stream background).\n", arg0, name);
+        console::message("%s %s clearBeforeUI [...] - Override clear color before Panorama UI.\n", arg0, name);
+        console::message("%s %s autoForceFullResSmoke [...] - Force full resolution smoke passes for depth.\n", arg0, name);
+        console::message("%s %s beforeCommands [...] - Commands to execute before the stream is rendered.\n", arg0, name);
+        console::message("%s %s afterCommands [...] - Commands to execute after the stream is rendered.\n", arg0, name);
+        console::message("%s %s actionFilter [...] - Filters applied first (by material name / entity handle / view).\n", arg0, name);
+        console::message("%s %s viewModelAction [...]\n", arg0, name);
+        console::message("%s %s particlesAction [...]\n", arg0, name);
+        console::message("%s %s firstPersonLegsAction [...]\n", arg0, name);
+        console::message("%s %s shellsAction [...]\n", arg0, name);
+        console::message("%s %s weaponsAction [...]\n", arg0, name);
+        console::message("%s %s playersAction [...]\n", arg0, name);
+        console::message("%s %s worldAction [...]\n", arg0, name);
+        console::message("%s %s skyAction [...]\n", arg0, name);
+        console::message("%s %s smokeAction [...]\n", arg0, name);
+        console::message("%s %s overlaysAction [...]\n", arg0, name);
+        console::message("%s %s scopeAction [...]\n", arg0, name);
+        console::message("%s %s drawCampath [...] - Whether to draw campath overlay in this stream.\n", arg0, name);
         return;
     }
 
-    StreamSettings& st = it->second;
-    bool update_preview = (!recording_.load() && iequals(preview_name_, name));
-
-    if (argc >= 3) {
-        const char* opt = args.argv(2);
-        if (iequals(opt, "record")) {
-            if (argc >= 4) { st.record = std::atoi(args.argv(3)) != 0; return; }
-            console::message("%s %s record 0|1\nCurrent value: %d\n", arg0, name, st.record ? 1 : 0);
-            return;
-        } else if (iequals(opt, "settings")) {
-            if (argc >= 4) {
-                auto s = RecordingSettingsManager::instance().get_by_name(args.argv(3));
-                if (!s) { console::warning("AFXERROR: No recording setting named %s.\n", args.argv(3)); return; }
-                st.recording_settings = std::move(s);
-                return;
-            }
-            console::message("%s %s settings <name>\nCurrent value: %s\n", arg0, name,
-                             st.recording_settings ? st.recording_settings->name().c_str() : "(none)");
-            return;
-        } else if (iequals(opt, "capture")) {
-            if (argc >= 4) {
-                if (iequals(args.argv(3), "normal")) st.capture_point = StreamCapturePoint::Normal;
-                else if (iequals(args.argv(3), "beforeUi")) st.capture_point = StreamCapturePoint::BeforeUi;
-                else { console::warning("AFXERROR: Expected normal|beforeUi.\n"); return; }
-                if (update_preview) record_start(true);
-                return;
-            }
-            console::message("%s %s capture normal|beforeUi\nCurrent value: %s\n", arg0, name,
-                             st.capture_point == StreamCapturePoint::BeforeUi ? "beforeUi" : "normal");
-            return;
-        } else if (iequals(opt, "captureType")) {
-            if (argc >= 4) {
-                const char* v = args.argv(3);
-                if (iequals(v, "normal")) st.capture_type = StreamCaptureType::Normal;
-                else if (iequals(v, "depth24")) st.capture_type = StreamCaptureType::Depth24;
-                else if (iequals(v, "depth24ZIP")) st.capture_type = StreamCaptureType::Depth24ZIP;
-                else if (iequals(v, "depthF")) st.capture_type = StreamCaptureType::DepthF;
-                else if (iequals(v, "depthFZIP")) st.capture_type = StreamCaptureType::DepthFZIP;
-                else if (iequals(v, "depthRgb")) st.capture_type = StreamCaptureType::DepthRgb;
-                else if (iequals(v, "alpha")) st.capture_type = StreamCaptureType::Alpha;
-                else { console::warning("AFXERROR: Invalid captureType %s.\n", v); return; }
-                if (update_preview) record_start(true);
-                return;
-            }
-            console::message("%s %s captureType normal|depth24|depth24ZIP|depthF|depthFZIP|depthRgb|alpha\n", arg0, name);
-            return;
-        } else if (iequals(opt, "depthMode")) {
-            if (argc >= 4) {
-                const char* v = args.argv(3);
-                if (iequals(v, "inverse")) st.depth_mode = StreamDepthMode::Inverse;
-                else if (iequals(v, "linear")) st.depth_mode = StreamDepthMode::Linear;
-                else if (iequals(v, "logE") || iequals(v, "log")) st.depth_mode = StreamDepthMode::LogE;
-                else if (iequals(v, "pyramidalLinear")) st.depth_mode = StreamDepthMode::PyramidalLinear;
-                else if (iequals(v, "pyramidalLogE") || iequals(v, "pyramidalLog")) st.depth_mode = StreamDepthMode::PyramidalLogE;
-                else { console::warning("AFXERROR: Invalid depthMode %s.\n", v); return; }
-                if (update_preview) record_start(true);
-                return;
-            }
-            console::message("%s %s depthMode inverse|linear|logE|pyramidalLinear|pyramidalLogE\n", arg0, name);
-            return;
-        } else if (iequals(opt, "depthChannels")) {
-            if (argc >= 4) {
-                const char* v = args.argv(3);
-                if (iequals(v, "gray")) st.depth_channels = StreamDepthChannels::Gray;
-                else if (iequals(v, "rgb")) st.depth_channels = StreamDepthChannels::Rgb;
-                else if (iequals(v, "dithered")) st.depth_channels = StreamDepthChannels::Dithered;
-                else { console::warning("AFXERROR: Invalid depthChannels %s.\n", v); return; }
-                if (update_preview) record_start(true);
-                return;
-            }
-            console::message("%s %s depthChannels gray|rgb|dithered\n", arg0, name);
-            return;
-        } else if (iequals(opt, "depthVal")) {
-            if (argc >= 4) { st.depth_val = static_cast<float>(std::atof(args.argv(3))); if (update_preview) record_start(true); return; }
-            console::message("%s %s depthVal <f>\nCurrent value: %f\n", arg0, name, st.depth_val);
-            return;
-        } else if (iequals(opt, "depthValMax")) {
-            if (argc >= 4) { st.depth_val_max = static_cast<float>(std::atof(args.argv(3))); if (update_preview) record_start(true); return; }
-            console::message("%s %s depthValMax <f>\nCurrent value: %f\n", arg0, name, st.depth_val_max);
-            return;
-        } else if (iequals(opt, "depthCompositeSmoke")) {
-            if (argc >= 4) { st.depth_composite_smoke = std::atoi(args.argv(3)) != 0; return; }
-            console::message("%s %s depthCompositeSmoke 0|1\nCurrent value: %d\n", arg0, name, st.depth_composite_smoke ? 1 : 0);
-            return;
-        } else if (iequals(opt, "autoForceFullResSmoke")) {
-            if (argc >= 4) { st.auto_force_full_res_smoke = std::atoi(args.argv(3)) != 0; return; }
-            console::message("%s %s autoForceFullResSmoke 0|1\nCurrent value: %d\n", arg0, name, st.auto_force_full_res_smoke ? 1 : 0);
-            return;
-        } else if (iequals(opt, "clear")) {
-            if (argc == 4 && iequals(args.argv(3), "default")) {
-                st.pass.clear.enabled = false;
-                if (update_preview) record_start(true);
-                return;
-            } else if (argc >= 7) {
-                st.pass.clear.enabled = true;
-                st.pass.clear.rgba[0] = static_cast<float>(std::atof(args.argv(3)));
-                st.pass.clear.rgba[1] = static_cast<float>(std::atof(args.argv(4)));
-                st.pass.clear.rgba[2] = static_cast<float>(std::atof(args.argv(5)));
-                st.pass.clear.rgba[3] = static_cast<float>(std::atof(args.argv(6)));
-                if (update_preview) record_start(true);
-                return;
-            }
-            console::message("%s %s clear default|(<fRed> <fGreen> <fBlue> <fAlpha>)\n", arg0, name);
-            return;
-        } else if (iequals(opt, "clearBeforeUI")) {
-            if (argc == 4 && iequals(args.argv(3), "none")) {
-                st.pass.clear_before_ui.enabled = false;
-                if (update_preview) record_start(true);
-                return;
-            } else if (argc >= 7) {
-                st.pass.clear_before_ui.enabled = true;
-                st.pass.clear_before_ui.rgba[0] = static_cast<float>(std::atof(args.argv(3)));
-                st.pass.clear_before_ui.rgba[1] = static_cast<float>(std::atof(args.argv(4)));
-                st.pass.clear_before_ui.rgba[2] = static_cast<float>(std::atof(args.argv(5)));
-                st.pass.clear_before_ui.rgba[3] = static_cast<float>(std::atof(args.argv(6)));
-                if (update_preview) record_start(true);
-                return;
-            }
-            console::message("%s %s clearBeforeUI none|(<fRed> <fGreen> <fBlue> <fAlpha>)\n", arg0, name);
-            return;
-        } else if (iequals(opt, "beforeCommands")) {
-            SubCommandArgs sub(args, 3);
-            edit_commands_subcmd(st.before_commands, sub);
-            return;
-        } else if (iequals(opt, "afterCommands")) {
-            SubCommandArgs sub(args, 3);
-            edit_commands_subcmd(st.after_commands, sub);
-            return;
-        } else if (iequals(opt, "actionFilter")) {
-            SubCommandArgs sub(args, 3);
-            auto copy = st.pass.action_filter
-                ? std::make_shared<SceneActionFilterList>(*st.pass.action_filter)
-                : std::make_shared<SceneActionFilterList>();
-            if (copy->console(sub)) {
-                st.pass.action_filter = std::move(copy);
-                if (update_preview) record_start(true);
-            }
-            return;
-        } else if (iequals(opt, "viewModelAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.view_model_action, sub); st.pass.sync_flags_from_actions(); if (update_preview) record_start(true); return; }
-        else if (iequals(opt, "particlesAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.particles_action, sub); st.pass.sync_flags_from_actions(); if (update_preview) record_start(true); return; }
-        else if (iequals(opt, "firstPersonLegsAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.first_person_legs_action, sub); st.pass.sync_flags_from_actions(); if (update_preview) record_start(true); return; }
-        else if (iequals(opt, "shellsAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.shells_action, sub); st.pass.sync_flags_from_actions(); if (update_preview) record_start(true); return; }
-        else if (iequals(opt, "weaponsAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.weapons_action, sub); st.pass.sync_flags_from_actions(); if (update_preview) record_start(true); return; }
-        else if (iequals(opt, "playersAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.players_action, sub); st.pass.sync_flags_from_actions(); if (update_preview) record_start(true); return; }
-        else if (iequals(opt, "worldAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.world_action, sub); st.pass.sync_flags_from_actions(); if (update_preview) record_start(true); return; }
-        else if (iequals(opt, "skyAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.sky_action, sub); st.pass.sync_flags_from_actions(); if (update_preview) record_start(true); return; }
-        else if (iequals(opt, "smokeAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.smoke_action, sub); st.pass.sync_flags_from_actions(); if (update_preview) record_start(true); return; }
-        else if (iequals(opt, "overlaysAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.overlays_action, sub); st.pass.sync_flags_from_actions(); if (update_preview) record_start(true); return; }
-        else if (iequals(opt, "scopeAction")) { SubCommandArgs sub(args, 3); edit_action_subcmd(st.pass.scope_action, sub); st.pass.sync_flags_from_actions(); if (update_preview) record_start(true); return; }
-        else if (iequals(opt, "drawCampath")) {
-            if (argc >= 4) { st.pass.do_campath_draw = std::atoi(args.argv(3)) != 0; return; }
-            console::message("%s %s drawCampath 0|1\nCurrent value: %d\n", arg0, name, st.pass.do_campath_draw ? 1 : 0);
-            return;
-        }
+finish_edit:
+    if (trigger_preview_restart) {
+        record_start(true);
     }
-
-    console::message(
-        "%s %s record | capture | settings | captureType | depthCompositeSmoke | depthVal | depthValMax | depthChannels | depthMode | clear | clearBeforeUI | autoForceFullResSmoke | beforeCommands | afterCommands | actionFilter | viewModelAction | particlesAction | firstPersonLegsAction | shellsAction | weaponsAction | playersAction | worldAction | skyAction | smokeAction | overlaysAction | scopeAction | drawCampath\n",
-        arg0, name);
 }
 
 void StreamsManager::console_remove(const CommandArgs& args) {
@@ -3425,6 +4580,187 @@ HINAWW_CON_COMMAND(mirv_streams, "Access to streams system.") {
         "mirv_streams picker [...] - Pick a visible material / entity.\n"
         "mirv_streams record [...] - Recording control.\n"
         "mirv_streams settings [...] - Recording settings (including system ffmpeg presets).\n");
+}
+
+HINAWW_CON_COMMAND_COMPLETER(mirv_streams) {
+    auto ctx = console::parse_completion_context(args, raw_line);
+    if (ctx.active_arg == 1) {
+        console::suggest_candidates(ctx, 1,
+            {"add", "edit", "remove", "print", "preview", "previewEnd", "picker", "record", "settings"},
+            out_suggestions);
+        return;
+    }
+
+    const char* cmd1 = args.argv(1);
+    if (iequals(cmd1, "add")) {
+        console::suggest_candidates(ctx, 2,
+            {"normal", "depth", "hudBlack", "hudWhite", "world",
+             "playersMatte", "weaponsMatte", "viewModelMatte", "particlesBlack", "particlesWhite",
+             "baseFx", "depthWorld", "matteEntity", "matteWorld", "alphaEntity", "alphaWorld"},
+            out_suggestions);
+        return;
+    }
+
+    if (iequals(cmd1, "remove") || iequals(cmd1, "preview")) {
+        console::suggest_candidates(ctx, 2, StreamsManager::instance().list_stream_names(), out_suggestions);
+        return;
+    }
+
+    if (iequals(cmd1, "edit")) {
+        if (ctx.active_arg == 2) {
+            console::suggest_candidates(ctx, 2, StreamsManager::instance().list_stream_names(), out_suggestions);
+            return;
+        }
+        if (ctx.active_arg == 3) {
+            console::suggest_candidates(ctx, 3,
+                {"record", "capture", "settings", "captureType", "depthCompositeSmoke",
+                 "depthVal", "depthValMax", "depthChannels", "depthMode",
+                 "clear", "clearBeforeUI", "autoForceFullResSmoke",
+                 "beforeCommands", "afterCommands", "actionFilter",
+                 "viewModelAction", "particlesAction", "firstPersonLegsAction", "shellsAction",
+                 "weaponsAction", "playersAction", "worldAction", "skyAction",
+                 "smokeAction", "overlaysAction", "scopeAction", "drawCampath"},
+                out_suggestions);
+            return;
+        }
+        const char* opt = args.argv(3);
+        if (ctx.active_arg == 4) {
+            if (iequals(opt, "record") || iequals(opt, "depthCompositeSmoke") ||
+                iequals(opt, "autoForceFullResSmoke") || iequals(opt, "drawCampath")) {
+                console::suggest_candidates(ctx, 4, {"0", "1"}, out_suggestions);
+            } else if (iequals(opt, "capture")) {
+                console::suggest_candidates(ctx, 4, {"beforePresent", "beforeUi"}, out_suggestions);
+            } else if (iequals(opt, "settings")) {
+                console::suggest_candidates(ctx, 4, RecordingSettingsManager::instance().list_names(), out_suggestions);
+            } else if (iequals(opt, "captureType")) {
+                console::suggest_candidates(ctx, 4,
+                    {"rgb", "rgba", "depthRgb", "depth24", "depth24ZIP", "depthF", "depthFZIP", "alpha"},
+                    out_suggestions);
+            } else if (iequals(opt, "depthChannels")) {
+                console::suggest_candidates(ctx, 4, {"gray", "splitRgb", "dithered"}, out_suggestions);
+            } else if (iequals(opt, "depthMode")) {
+                console::suggest_candidates(ctx, 4,
+                    {"inverse", "linear", "logE", "pyramidalLinear", "pyramidalLogE"},
+                    out_suggestions);
+            } else if (iequals(opt, "clear")) {
+                console::suggest_candidates(ctx, 4, {"default"}, out_suggestions);
+            } else if (iequals(opt, "clearBeforeUI")) {
+                console::suggest_candidates(ctx, 4, {"none"}, out_suggestions);
+            } else if (iequals(opt, "beforeCommands") || iequals(opt, "afterCommands")) {
+                console::suggest_candidates(ctx, 4, {"add", "print", "clear"}, out_suggestions);
+            } else if (iequals(opt, "actionFilter")) {
+                console::suggest_candidates(ctx, 4, {"addEx", "print", "remove", "move", "clear"}, out_suggestions);
+            } else if (iequals(opt, "viewModelAction") || iequals(opt, "particlesAction") ||
+                       iequals(opt, "firstPersonLegsAction") || iequals(opt, "shellsAction") ||
+                       iequals(opt, "weaponsAction") || iequals(opt, "playersAction") ||
+                       iequals(opt, "worldAction") || iequals(opt, "skyAction") ||
+                       iequals(opt, "smokeAction") || iequals(opt, "overlaysAction") ||
+                       iequals(opt, "scopeAction")) {
+                console::suggest_candidates(ctx, 4, {"draw", "noDraw", "zOnly"}, out_suggestions);
+            }
+            return;
+        }
+        if (ctx.active_arg >= 5 && iequals(opt, "actionFilter") && iequals(args.argv(4), "addEx")) {
+            console::suggest_candidates(ctx, ctx.active_arg,
+                {"action=draw", "action=noDraw", "action=zOnly",
+                 "scope=object", "scope=pass",
+                 "name=", "modelName=", "className=", "viewName=", "viewPass=",
+                 "handle=", "parentHandle=", "rootHandle="},
+                out_suggestions);
+            return;
+        }
+        return;
+    }
+
+    if (iequals(cmd1, "picker")) {
+        console::suggest_candidates(ctx, 2,
+            {"pickEntity", "pickMaterial", "visible", "hidden", "print", "stop"},
+            out_suggestions);
+        return;
+    }
+
+    if (iequals(cmd1, "record")) {
+        if (ctx.active_arg == 2) {
+            console::suggest_candidates(ctx, 2,
+                {"start", "end", "name", "take", "format", "fps", "screen",
+                 "startMovieWav", "startMovieWavPath", "cam", "campath"},
+                out_suggestions);
+            return;
+        }
+        const char* cmd2 = args.argv(2);
+        if (ctx.active_arg == 3) {
+            if (iequals(cmd2, "format")) {
+                console::suggest_candidates(ctx, 3, {"tga", "bmp"}, out_suggestions);
+            } else if (iequals(cmd2, "fps")) {
+                console::suggest_candidates(ctx, 3, {"default", "30", "60", "120", "240", "300", "600"}, out_suggestions);
+            } else if (iequals(cmd2, "startMovieWav")) {
+                console::suggest_candidates(ctx, 3, {"0", "1"}, out_suggestions);
+            } else if (iequals(cmd2, "startMovieWavPath")) {
+                console::suggest_candidates(ctx, 3, {"default"}, out_suggestions);
+            } else if (iequals(cmd2, "screen")) {
+                console::suggest_candidates(ctx, 3, {"enabled", "settings"}, out_suggestions);
+            } else if (iequals(cmd2, "cam") || iequals(cmd2, "campath")) {
+                console::suggest_candidates(ctx, 3, {"enabled", "path"}, out_suggestions);
+            }
+            return;
+        }
+        if (ctx.active_arg == 4) {
+            const char* cmd3 = args.argv(3);
+            if (iequals(cmd2, "screen")) {
+                if (iequals(cmd3, "enabled")) {
+                    console::suggest_candidates(ctx, 4, {"0", "1"}, out_suggestions);
+                } else if (iequals(cmd3, "settings")) {
+                    console::suggest_candidates(ctx, 4, RecordingSettingsManager::instance().list_names(), out_suggestions);
+                }
+            } else if (iequals(cmd2, "cam") || iequals(cmd2, "campath")) {
+                if (iequals(cmd3, "enabled")) {
+                    console::suggest_candidates(ctx, 4, {"0", "1"}, out_suggestions);
+                } else if (iequals(cmd3, "path")) {
+                    console::suggest_candidates(ctx, 4, {"default"}, out_suggestions);
+                }
+            }
+            return;
+        }
+        return;
+    }
+
+    if (iequals(cmd1, "settings")) {
+        if (ctx.active_arg == 2) {
+            console::suggest_candidates(ctx, 2, {"print", "edit", "remove", "add"}, out_suggestions);
+            return;
+        }
+        const char* cmd2 = args.argv(2);
+        if (ctx.active_arg == 3) {
+            if (iequals(cmd2, "edit") || iequals(cmd2, "remove")) {
+                console::suggest_candidates(ctx, 3, RecordingSettingsManager::instance().list_names(), out_suggestions);
+            } else if (iequals(cmd2, "add")) {
+                console::suggest_candidates(ctx, 3, {"ffmpeg", "ffmpegEx", "sampler", "multi", "interleave"}, out_suggestions);
+            }
+            return;
+        }
+        if (iequals(cmd2, "edit")) {
+            if (ctx.active_arg == 4) {
+                if (auto s = RecordingSettingsManager::instance().get_by_name(args.argv(3))) {
+                    console::suggest_candidates(ctx, 4, s->edit_subcommands(), out_suggestions);
+                }
+                return;
+            }
+            if (ctx.active_arg == 5) {
+                const char* opt = args.argv(4);
+                if (iequals(opt, "format")) {
+                    console::suggest_candidates(ctx, 5, {"tga", "bmp"}, out_suggestions);
+                } else if (iequals(opt, "method")) {
+                    console::suggest_candidates(ctx, 5, {"rectangle", "trapezoid"}, out_suggestions);
+                } else if (iequals(opt, "settings") || iequals(opt, "add") || iequals(opt, "remove")) {
+                    console::suggest_candidates(ctx, 5, RecordingSettingsManager::instance().list_names(), out_suggestions);
+                } else if (iequals(opt, "path") || iequals(opt, "ffmpegPath")) {
+                    console::suggest_candidates(ctx, 5, {"default"}, out_suggestions);
+                }
+                return;
+            }
+        }
+        return;
+    }
 }
 
 } // namespace hinaww

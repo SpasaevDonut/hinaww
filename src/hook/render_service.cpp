@@ -3,6 +3,7 @@
 #include "hook/console.h"
 #include "hook/cs2_sdk.h"
 #include "hook/linux_hooks.h"
+#include "hook/mirv_campath.h"
 #include "hook/vulkan_streams.h"
 
 #include <atomic>
@@ -33,7 +34,7 @@ void* detour_swcl_commit(void* self) {
     void* stream = orig ? orig(self) : nullptr;
     if (stream) {
         int pass_idx = vulkan_streams_get_engine_pass_idx();
-        if (pass_idx >= 0) {
+        if (pass_idx >= 0 || g_campath_draw.enabled) {
             vulkan_streams_tag_command_stream(stream, pass_idx);
         }
     }
@@ -44,11 +45,15 @@ uint64_t detour_exec_cmd_stream(void* a1, void* a2, void* cmd_stream,
                                 void* a4, void* a5, uint64_t a6) {
     auto orig = g_hook_exec_cmd_stream.trampoline<ExecCmdStreamFn>();
     if (!orig) return 0;
-    int pass_idx = vulkan_streams_consume_command_stream(cmd_stream);
-    int prev = (pass_idx >= 0) ? vulkan_streams_swap_tls_pass_idx(pass_idx) : -2;
+    FrameCameraTag tag = vulkan_streams_consume_command_stream(cmd_stream);
+    FrameCameraTag prev{};
+    const bool swapped = (tag.pass_idx >= 0 || tag.has_cam);
+    if (swapped) {
+        prev = vulkan_streams_swap_tls_frame_tag(tag);
+    }
     uint64_t res = orig(a1, a2, cmd_stream, a4, a5, a6);
-    if (prev != -2) {
-        vulkan_streams_swap_tls_pass_idx(prev);
+    if (swapped) {
+        vulkan_streams_swap_tls_frame_tag(prev);
     }
     return res;
 }

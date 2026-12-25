@@ -2,6 +2,7 @@
 
 #include "hook/console.h"
 #include "hook/image_output.h"
+#include "hook/mirv_campath.h"
 #include "hook/output_path.h"
 #include "hook/stream_settings.h"
 
@@ -34,12 +35,21 @@ struct VulkanHookStatus {
 VulkanHookStatus vulkan_streams_get_status();
 void vulkan_streams_on_level_init();
 
-// Exact per-pass multi-threaded Vulkan software command stream tagging
-// (wired from SWCL::Commit and CRenderThreadVulkan::ExecuteCommandStream in render_service.cpp)
+// Exact per-frame / per-pass multi-threaded Vulkan software command stream tagging
+// (wired from MakeMatrices, SWCL::Commit, and CRenderThreadVulkan::ExecuteCommandStream)
+struct FrameCameraTag {
+    int pass_idx = -1;
+    bool has_cam = false;
+    CameraState cam{};
+    double cur_time = 0.0;
+    uint64_t frame_id = 0;
+};
+
 int vulkan_streams_get_engine_pass_idx();
+void vulkan_streams_set_engine_camera(const CameraState& cam, double cur_time);
 void vulkan_streams_tag_command_stream(void* cmd_stream, int pass_idx);
-int vulkan_streams_consume_command_stream(void* cmd_stream);
-int vulkan_streams_swap_tls_pass_idx(int new_pass_idx);
+FrameCameraTag vulkan_streams_consume_command_stream(void* cmd_stream);
+FrameCameraTag vulkan_streams_swap_tls_frame_tag(const FrameCameraTag& new_tag);
 
 // ---------------------------------------------------------------------------
 // Depth linearization (exact 1-to-1 formulas from shaders/afx_depth_ps_5_0.fxc)
@@ -115,6 +125,7 @@ public:
     void console_preview_end();
     void console_record_screen(const CommandArgs& args);
     void console_picker(const CommandArgs& args);
+    std::vector<std::string> list_stream_names() const;
 
     // Shutdown cleanly on game exit
     void shutdown();

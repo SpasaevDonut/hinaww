@@ -1,6 +1,7 @@
 #include "common/config.h"
 #include "common/string_tools.h"
 #include "hook/addresses.h"
+#include "hook/campath_drawer.h"
 #include "hook/console.h"
 #include "hook/cs2_sdk.h"
 #include "hook/ffmpeg_stream.h"
@@ -336,12 +337,17 @@ void install_source2client_hooks(void* client_iface) {
 }
 
 // ---------------------------------------------------------------------------
-// ClientModeShared::OverrideView hook — drives mirv_campath, mirv_camio, mirv_fov, mirv_input.
-// Runs right after CS2 populates CViewSetup and BEFORE CViewRender::SetUpView
-// computes AngleVectors / g_vecOrigin / MakeMatrices.
+// ClientModeShared::OverrideView + CViewRender::MakeMatrices hooks
+// - OverrideView drives mirv_campath, mirv_camio, mirv_fov, mirv_input in
+//   exact 4:3 base FOV (1-to-1 with HLAE), undoing/reapplying CS2's Hor+
+//   ScaleFOVByWidthRatio at the end of OverrideView.
+// - MakeMatrices captures CS2's exact ProjectionMatrix (+0x218) and
+//   WorldToScreenMatrix (+0x298) immediately after CS2 builds them.
 // ---------------------------------------------------------------------------
 InlineHook g_override_view_hook;
+InlineHook g_make_matrices_hook;
 using OverrideViewFn = void (*)(void* self, void* view_setup);
+using MakeMatricesFn = void (*)(void* self);
 
 std::chrono::steady_clock::time_point g_last_cam_tp;
 bool g_has_cam_tp = false;
@@ -355,19 +361,32 @@ void hooked_override_view(void* self, void* view_setup) {
     if (!view_setup) return;
 
     auto* vs = reinterpret_cast<uint8_t*>(view_setup);
-    int32_t w = *reinterpret_cast<int32_t*>(vs + cs2::offsets::CViewSetup_Width);
-    int32_t h = *reinterpret_cast<int32_t*>(vs + cs2::offsets::CViewSetup_Height);
-    float fov = *reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_Fov);
+    const int32_t w = *reinterpret_cast<const int32_t*>(vs + cs2::offsets::CViewSetup_Width);
+    const int32_t h = *reinterpret_cast<const int32_t*>(vs + cs2::offsets::CViewSetup_Height);
+    const float raw_fov = *reinterpret_cast<const float*>(vs + cs2::offsets::CViewSetup_Fov);
     auto* origin = reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_Origin);
     auto* angles = reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_Angles);
-    float near_z = *reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_NearZ);
-    float far_z = *reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_FarZ);
+    const float near_z = *reinterpret_cast<const float*>(vs + cs2::offsets::CViewSetup_NearZ);
+    const float far_z = *reinterpret_cast<const float*>(vs + cs2::offsets::CViewSetup_FarZ);
+    const float raw_aspect = *reinterpret_cast<const float*>(vs + cs2::offsets::CViewSetup_AspectRatio);
+    const uint8_t flags = *(vs + cs2::offsets::CViewSetup_Flags);
 
     // Guard against auxiliary/mini views or uninitialized setup
-    if (w < 320 || h < 240 || fov <= 1.0f || fov >= 179.0f ||
+    if (w < 320 || h < 240 || raw_fov <= 1.0f || raw_fov >= 179.0f ||
         !std::isfinite(origin[0]) || !std::isfinite(origin[1]) || !std::isfinite(origin[2])) {
         return;
     }
+
+    // CS2 runs ScaleFOVByWidthRatio(fov_43, aspect * 0.75) right before returning from
+    // OverrideView whenever (m_nFlags & 2) == 0. Convert to 4:3 base FOV here so
+    // mirv_campath, mirv_fov, mirv_input, and mirv_camio match HLAE 1-to-1.
+    const double aspect = (raw_aspect > 0.01f && std::isfinite(raw_aspect))
+                              ? static_cast<double>(raw_aspect)
+                              : (static_cast<double>(w) / static_cast<double>(h));
+    const bool fov_was_scaled = ((flags & 0x2u) == 0);
+    const double fov_43 = fov_was_scaled
+                              ? alien_swarm_inverse_fov_scaling(aspect, 1.0, static_cast<double>(raw_fov))
+                              : static_cast<double>(raw_fov);
 
     CameraState cam;
     cam.x = origin[0];
@@ -376,7 +395,8 @@ void hooked_override_view(void* self, void* view_setup) {
     cam.pitch = angles[0];
     cam.yaw = angles[1];
     cam.roll = angles[2];
-    cam.fov = fov;
+    cam.fov = fov_43;
+    cam.aspect_ratio = aspect;
     cam.width = w;
     cam.height = h;
     if (near_z > 0.01f && std::isfinite(near_z)) cam.near_z = near_z;
@@ -386,11 +406,8 @@ void hooked_override_view(void* self, void* view_setup) {
     if (!s_logged_view_setup.exchange(true)) {
         const char* dbg = std::getenv(kEnvDebug);
         if (dbg && std::strcmp(dbg, "1") == 0) {
-            auto* f = reinterpret_cast<const float*>(vs + 0x4B8);
-            console::log_info("[VIEWDBG] w=%d h=%d fov=%.2f +0x4B8..+0x4E8: "
-                              "[4B8]=%.2f [4BC]=%.2f [4C0]=%.2f [4C4]=%.2f [4C8]=%.2f [4CC]=%.2f "
-                              "[4D0]=%.2f [4D4]=%.2f [4D8]=%.2f [4DC]=%.2f [4E0]=%.2f [4E4]=%.2f\n",
-                              w, h, fov, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]);
+            console::log_info("[VIEWDBG] w=%d h=%d raw_fov=%.2f fov43=%.2f aspect=%.4f flags=0x%02x near=%.2f far=%.1f\n",
+                              w, h, raw_fov, fov_43, aspect, static_cast<unsigned>(flags), cam.near_z, cam.far_z);
         }
     }
 
@@ -441,10 +458,15 @@ void hooked_override_view(void* self, void* view_setup) {
         angles[0] = static_cast<float>(cam.pitch);
         angles[1] = static_cast<float>(cam.yaw);
         angles[2] = static_cast<float>(cam.roll);
-        *reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_Fov) = static_cast<float>(cam.fov);
+        const double out_fov = fov_was_scaled
+                                   ? alien_swarm_fov_scaling(aspect, 1.0, cam.fov)
+                                   : cam.fov;
+        *reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_Fov) =
+            static_cast<float>(std::clamp(out_fov, 1.0, 179.0));
     }
 
     g_last_camera = cam;
+    vulkan_streams_set_engine_camera(cam, g_mirv_time.get_time());
 
     // Export camera frame if mirv_camio export or `mirv_streams record cam` is active
     if (!render_service_in_extra_pass()) {
@@ -463,18 +485,101 @@ void hooked_override_view(void* self, void* view_setup) {
     }
 }
 
+void hooked_make_matrices(void* self) {
+    if (auto orig = g_make_matrices_hook.trampoline<MakeMatricesFn>()) {
+        orig(self);
+    }
+    if (!self) return;
+
+    const auto* base = reinterpret_cast<const uint8_t*>(self);
+    const auto* vs = base + cs2::offsets::CViewRender_ViewSetup;
+    const int32_t w = *reinterpret_cast<const int32_t*>(vs + cs2::offsets::CViewSetup_Width);
+    const int32_t h = *reinterpret_cast<const int32_t*>(vs + cs2::offsets::CViewSetup_Height);
+    if (w < 320 || h < 240) return;
+
+    const auto* proj = reinterpret_cast<const float*>(base + cs2::offsets::CViewRender_ProjectionMatrix);
+    const auto* w2s = reinterpret_cast<const float*>(base + cs2::offsets::CViewRender_WorldToScreenMatrix);
+
+    bool proj_ok = true;
+    bool w2s_ok = true;
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(proj[i])) proj_ok = false;
+        if (!std::isfinite(w2s[i])) w2s_ok = false;
+    }
+    if (!w2s_ok) return;
+    const double w2s_row3_norm =
+        static_cast<double>(w2s[12]) * w2s[12] +
+        static_cast<double>(w2s[13]) * w2s[13] +
+        static_cast<double>(w2s[14]) * w2s[14];
+    if (w2s_row3_norm < 1e-6) return;
+
+    CameraState cam = g_last_camera;
+    cam.width = w;
+    cam.height = h;
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            cam.w2s[r][c] = static_cast<double>(w2s[r * 4 + c]);
+            if (proj_ok) {
+                cam.proj[r][c] = static_cast<double>(proj[r * 4 + c]);
+            }
+        }
+    }
+    cam.has_w2s = true;
+    cam.has_proj = proj_ok && (std::abs(cam.proj[0][0]) > 1e-4) && (std::abs(cam.proj[1][1]) > 1e-4);
+
+    static std::atomic<bool> s_logged_mat{false};
+    if (!s_logged_mat.exchange(true)) {
+        const char* dbg = std::getenv(kEnvDebug);
+        if (dbg && std::strcmp(dbg, "1") == 0) {
+            double analytic[4][4];
+            CameraState no_w2s = cam;
+            no_w2s.has_w2s = false;
+            CampathDrawer::build_world_to_screen(no_w2s, analytic);
+            console::log_info("[MATDBG] w=%d h=%d aspect=%.4f fov43=%.2f proj=(%.4f, %.4f)\n"
+                              "  CS2 w2s[0]=(%.4f, %.4f, %.4f, %.4f)\n"
+                              "  CS2 w2s[1]=(%.4f, %.4f, %.4f, %.4f)\n"
+                              "  CS2 w2s[3]=(%.4f, %.4f, %.4f, %.4f)\n"
+                              "  ANA w2s[0]=(%.4f, %.4f, %.4f, %.4f)\n"
+                              "  ANA w2s[1]=(%.4f, %.4f, %.4f, %.4f)\n"
+                              "  ANA w2s[3]=(%.4f, %.4f, %.4f, %.4f)\n",
+                              w, h, cam.aspect_ratio, cam.fov, cam.proj[0][0], cam.proj[1][1],
+                              cam.w2s[0][0], cam.w2s[0][1], cam.w2s[0][2], cam.w2s[0][3],
+                              cam.w2s[1][0], cam.w2s[1][1], cam.w2s[1][2], cam.w2s[1][3],
+                              cam.w2s[3][0], cam.w2s[3][1], cam.w2s[3][2], cam.w2s[3][3],
+                              analytic[0][0], analytic[0][1], analytic[0][2], analytic[0][3],
+                              analytic[1][0], analytic[1][1], analytic[1][2], analytic[1][3],
+                              analytic[3][0], analytic[3][1], analytic[3][2], analytic[3][3]);
+        }
+    }
+
+    g_last_camera = cam;
+    vulkan_streams_set_engine_camera(cam, g_mirv_time.get_time());
+}
+
 void install_view_render_hook() {
     if (g_view_render_hooked.load()) return;
-    if (!g_addrs.client_setup_view) return;
+    if (!g_addrs.client_setup_view && !g_addrs.client_view_render_make_matrices) return;
     if (g_view_render_hooked.exchange(true)) return;
 
-    if (g_override_view_hook.install(reinterpret_cast<void*>(g_addrs.client_setup_view),
-                                     reinterpret_cast<void*>(&hooked_override_view))) {
-        console::log_info("Hooked ClientModeShared::OverrideView @ %p\n",
-                          reinterpret_cast<void*>(g_addrs.client_setup_view));
-    } else {
-        console::log_info("ERROR: Failed to hook ClientModeShared::OverrideView @ %p\n",
-                          reinterpret_cast<void*>(g_addrs.client_setup_view));
+    if (g_addrs.client_setup_view) {
+        if (g_override_view_hook.install(reinterpret_cast<void*>(g_addrs.client_setup_view),
+                                         reinterpret_cast<void*>(&hooked_override_view))) {
+            console::log_info("Hooked ClientModeShared::OverrideView @ %p\n",
+                              reinterpret_cast<void*>(g_addrs.client_setup_view));
+        } else {
+            console::log_info("ERROR: Failed to hook ClientModeShared::OverrideView @ %p\n",
+                              reinterpret_cast<void*>(g_addrs.client_setup_view));
+        }
+    }
+    if (g_addrs.client_view_render_make_matrices) {
+        if (g_make_matrices_hook.install(reinterpret_cast<void*>(g_addrs.client_view_render_make_matrices),
+                                         reinterpret_cast<void*>(&hooked_make_matrices))) {
+            console::log_info("Hooked CViewRender::MakeMatrices @ %p\n",
+                              reinterpret_cast<void*>(g_addrs.client_view_render_make_matrices));
+        } else {
+            console::log_info("ERROR: Failed to hook CViewRender::MakeMatrices @ %p\n",
+                              reinterpret_cast<void*>(g_addrs.client_view_render_make_matrices));
+        }
     }
 }
 

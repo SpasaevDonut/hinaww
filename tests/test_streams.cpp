@@ -243,6 +243,121 @@ void test_mirv_streams_commands_and_presets() {
     CHECK(console::dispatch_local("mirv_streams edit main settings afxFfmpegYuv420p"), "edit main settings");
     CHECK(console::dispatch_local("mirv_streams edit zpass depthVal 4096"), "edit zpass depthVal");
     CHECK(console::dispatch_local("mirv_streams edit zpass depthValMax 0"), "edit zpass depthValMax");
+    CHECK(console::dispatch_local("mirv_streams edit zpass depthChannels splitRgb"), "edit zpass depthChannels splitRgb");
+    CHECK(console::dispatch_local("mirv_streams edit main capture beforePresent"), "edit main capture beforePresent");
+    CHECK(console::dispatch_local("mirv_streams edit main captureType rgb"), "edit main captureType rgb");
+
+    // Verify `mirv_streams edit main` prints ALL 27 settings cleanly on separate lines (no single >240 char line!)
+    sink.clear();
+    CHECK(console::dispatch_local("mirv_streams edit main"), "mirv_streams edit main prints help");
+    size_t line_count = 0;
+    size_t max_line_len = 0;
+    {
+        size_t pos = 0;
+        while (pos < sink.size()) {
+            size_t nl = sink.find('\n', pos);
+            if (nl == std::string::npos) nl = sink.size();
+            size_t len = nl - pos;
+            if (len > 0) ++line_count;
+            if (len > max_line_len) max_line_len = len;
+            pos = nl + 1;
+        }
+    }
+    CHECK(line_count == 27, "mirv_streams edit main prints all 27 settings on separate lines");
+    CHECK(max_line_len < 200, "every mirv_streams edit help line is safely under CS2's 300-char console limit");
+    CHECK(sink.find("mirv_streams edit main record [...]") != std::string::npos, "edit help lists record");
+    CHECK(sink.find("mirv_streams edit main captureType [...]") != std::string::npos, "edit help lists captureType");
+    CHECK(sink.find("mirv_streams edit main depthMode [...]") != std::string::npos, "edit help lists depthMode");
+    CHECK(sink.find("mirv_streams edit main worldAction [...]") != std::string::npos, "edit help lists worldAction");
+    CHECK(sink.find("mirv_streams edit main drawCampath [...]") != std::string::npos, "edit help lists drawCampath");
+
+    // Verify Current value output for queried options
+    for (const char* q : {"capture", "captureType", "depthMode", "depthChannels", "clear", "clearBeforeUI"}) {
+        sink.clear();
+        CHECK(console::dispatch_local(std::string("mirv_streams edit main ") + q), "query stream option");
+        CHECK(sink.find("Current value:") != std::string::npos, "queried option prints Current value");
+    }
+
+    // Verify native autosuggest tree for mirv_streams & mirv_campath & top-level mirv_
+    {
+        auto has = [](const std::vector<std::string>& v, const std::string& target) {
+            for (const auto& s : v) {
+                if (s == target) return true;
+            }
+            return false;
+        };
+
+        auto top = console::complete_local("mirv_");
+        CHECK(has(top, "mirv_streams"), "top-level mirv_ suggests mirv_streams");
+        CHECK(has(top, "mirv_campath"), "top-level mirv_ suggests mirv_campath");
+
+        auto s_sub = console::complete_local("mirv_streams ");
+        CHECK(has(s_sub, "mirv_streams add"), "mirv_streams suggests add");
+        CHECK(has(s_sub, "mirv_streams edit"), "mirv_streams suggests edit");
+        CHECK(has(s_sub, "mirv_streams record"), "mirv_streams suggests record");
+        CHECK(has(s_sub, "mirv_streams settings"), "mirv_streams suggests settings");
+
+        auto s_edit_stream = console::complete_local("mirv_streams edit ");
+        CHECK(has(s_edit_stream, "mirv_streams edit main"), "mirv_streams edit suggests dynamic stream main");
+        CHECK(has(s_edit_stream, "mirv_streams edit zpass"), "mirv_streams edit suggests dynamic stream zpass");
+
+        auto s_edit_opts = console::complete_local("mirv_streams edit main ");
+        CHECK(s_edit_opts.size() == 27, "mirv_streams edit main suggests all 27 options");
+        CHECK(has(s_edit_opts, "mirv_streams edit main depthVal"), "edit main suggests depthVal");
+        CHECK(has(s_edit_opts, "mirv_streams edit main worldAction"), "edit main suggests worldAction");
+
+        auto s_edit_dep = console::complete_local("mirv_streams edit main dep");
+        CHECK(s_edit_dep.size() == 5, "mirv_streams edit main dep filters to 5 depth* options");
+        CHECK(has(s_edit_dep, "mirv_streams edit main depthMode"), "dep suggests depthMode");
+        CHECK(has(s_edit_dep, "mirv_streams edit main depthChannels"), "dep suggests depthChannels");
+
+        auto s_edit_dm = console::complete_local("mirv_streams edit main depthMode ");
+        CHECK(has(s_edit_dm, "mirv_streams edit main depthMode pyramidalLinear"), "depthMode suggests pyramidalLinear");
+
+        auto s_edit_dc = console::complete_local("mirv_streams edit main depthChannels ");
+        CHECK(has(s_edit_dc, "mirv_streams edit main depthChannels splitRgb"), "depthChannels suggests splitRgb");
+
+        auto s_edit_set = console::complete_local("mirv_streams edit main settings afxFf");
+        CHECK(has(s_edit_set, "mirv_streams edit main settings afxFfmpeg"), "settings suggests afxFfmpeg");
+        CHECK(has(s_edit_set, "mirv_streams edit main settings afxFfmpegYuv420p"), "settings suggests afxFfmpegYuv420p");
+
+        auto s_edit_act = console::complete_local("mirv_streams edit main worldAction ");
+        CHECK(has(s_edit_act, "mirv_streams edit main worldAction draw"), "worldAction suggests draw");
+        CHECK(has(s_edit_act, "mirv_streams edit main worldAction noDraw"), "worldAction suggests noDraw");
+        CHECK(has(s_edit_act, "mirv_streams edit main worldAction zOnly"), "worldAction suggests zOnly");
+
+        auto s_edit_af = console::complete_local("mirv_streams edit main actionFilter addEx ");
+        CHECK(has(s_edit_af, "mirv_streams edit main actionFilter addEx action=noDraw"), "actionFilter addEx suggests action=noDraw");
+
+        auto cp_interp = console::complete_local("mirv_campath edit interp rotation ");
+        CHECK(has(cp_interp, "mirv_campath edit interp rotation sCubic"), "mirv_campath edit interp rotation suggests sCubic");
+    }
+
+    // Verify SceneSystem shadow atlas console spam filter (default ON)
+    CHECK(console::shadow_atlas_spam_filter_enabled(), "shadowAtlasSpam filter enabled by default");
+    CHECK(console::is_shadow_atlas_spam_message(
+              "Light %p: failed to allocate %ix%i shadow %s from atlas (%i failed this frame, freed %i lru rects)\n"),
+          "suppresses Light shadow atlas spam format string");
+    CHECK(console::is_shadow_atlas_spam_message(
+              "Cached Light %p (%s): failed to allocate %ix%i shadow from atlas (%i failed this frame, freed %i lru rects)\n"),
+          "suppresses Cached Light shadow atlas spam");
+    CHECK(console::is_shadow_atlas_spam_message(
+              "View %s: failed to allocate %ix%i CSM %i for %s -- %s\n"),
+          "suppresses View CSM shadow atlas spam");
+    CHECK(console::is_shadow_atlas_spam_message(
+              "Too many cached shadows needed per frame, maximum is %i, failed to allocate %i this frame\n"),
+          "suppresses Too many cached shadows spam");
+    CHECK(console::is_shadow_atlas_spam_message(
+              "[SceneSystem] Light 0x7f31b1cd08b0: failed to allocate 1792x1792 shadow Player 0 - Mixed Shadow 0 from atlas (1 failed this frame, freed 0 lru rects)\n"),
+          "suppresses formatted SceneSystem shadow atlas spam");
+    CHECK(!console::is_shadow_atlas_spam_message("Loaded map de_dust2\n"), "does not suppress normal logs");
+    CHECK(!console::is_shadow_atlas_spam_message("Light 0x1234 created ok\n"), "does not suppress non-error light logs");
+    CHECK(!console::is_shadow_atlas_spam_message("Failed to allocate GPU buffer\n"), "does not suppress unrelated allocation errors");
+    console::set_shadow_atlas_spam_filter(false);
+    CHECK(!console::shadow_atlas_spam_filter_enabled(), "shadowAtlasSpam filter can be disabled");
+    console::set_shadow_atlas_spam_filter(true);
+    CHECK(console::shadow_atlas_spam_filter_enabled(), "shadowAtlasSpam filter can be re-enabled");
+
     CHECK(console::dispatch_local("mirv_streams record fps 60"), "record fps 60");
     CHECK(console::dispatch_local("mirv_streams record campath 1"), "record campath 1");
     CHECK(console::dispatch_local("mirv_streams record cam 1"), "record cam 1");

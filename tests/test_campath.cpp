@@ -1,3 +1,4 @@
+#include "hook/campath_drawer.h"
 #include "hook/console.h"
 #include "hook/cs2_sdk.h"
 #include "hook/math_campath.h"
@@ -207,12 +208,93 @@ void test_camio_and_fov_scaling() {
     std::remove(cam_path.c_str());
 }
 
+void test_campath_projection_and_gpu_verts() {
+    // 1. 16:9 (1920x1080) with 4:3 base FOV = 90 deg -> Hor+ horizontal FOV = 106.260205 deg
+    CameraState cam{};
+    cam.x = 0.0; cam.y = 0.0; cam.z = 0.0;
+    cam.pitch = 0.0; cam.yaw = 0.0; cam.roll = 0.0;
+    cam.fov = 90.0;
+    cam.width = 1920; cam.height = 1080;
+    cam.aspect_ratio = 1920.0 / 1080.0;
+
+    double m[4][4];
+    CampathDrawer::build_world_to_screen(cam, m);
+
+    float sx = 0.0f, sy = 0.0f;
+    CHECK(CampathDrawer::world_to_screen(m, 1920, 1080, {100.0, 0.0, 0.0}, sx, sy), "center point visible");
+    CHECK_NEAR(sx, 960.0, 1e-3, "center x");
+    CHECK_NEAR(sy, 540.0, 1e-3, "center y");
+
+    // Exact right frustum edge at 16:9: tan(half_h) = (16/9)/(4/3) * tan(45) = 4/3
+    CHECK(CampathDrawer::world_to_screen(m, 1920, 1080, {100.0, -100.0 * (4.0 / 3.0), 0.0}, sx, sy), "16:9 right edge");
+    CHECK_NEAR(sx, 1920.0, 1e-2, "16:9 right edge x == 1920");
+    CHECK_NEAR(sy, 540.0, 1e-2, "16:9 right edge y == 540");
+
+    // Exact top frustum edge (Hor+ keeps vertical tan_half_v = 3/4 regardless of aspect!)
+    CHECK(CampathDrawer::world_to_screen(m, 1920, 1080, {100.0, 0.0, 75.0}, sx, sy), "16:9 top edge");
+    CHECK_NEAR(sx, 960.0, 1e-2, "16:9 top edge x == 960");
+    CHECK_NEAR(sy, 0.0, 1e-2, "16:9 top edge y == 0");
+
+    // 2. Ultrawide 1920x810: CS2 ScaleFOVByWidthRatio gives raw_fov = 120.706 deg;
+    //    inverse scaling recovers exact 90.0 deg 4:3 base FOV (no double-scaling!)
+    const double uw_aspect = 1920.0 / 810.0;
+    const double cs2_raw_fov = alien_swarm_fov_scaling(uw_aspect, 1.0, 90.0);
+    const double recovered_fov43 = alien_swarm_inverse_fov_scaling(uw_aspect, 1.0, cs2_raw_fov);
+    CHECK_NEAR(recovered_fov43, 90.0, 1e-6, "ultrawide inverse FOV recovery");
+
+    cam.width = 1920; cam.height = 810;
+    cam.aspect_ratio = uw_aspect;
+    cam.fov = recovered_fov43;
+    CampathDrawer::build_world_to_screen(cam, m);
+    const double expected_tan_h = std::tan(0.5 * cs2_raw_fov * M_PI / 180.0);
+    CHECK(CampathDrawer::world_to_screen(m, 1920, 810, {100.0, -100.0 * expected_tan_h, 0.0}, sx, sy), "uw right edge");
+    CHECK_NEAR(sx, 1920.0, 1e-2, "ultrawide right edge x == 1920");
+    CHECK(CampathDrawer::world_to_screen(m, 1920, 810, {100.0, 0.0, 75.0}, sx, sy), "uw top edge");
+    CHECK_NEAR(sy, 0.0, 1e-2, "ultrawide top edge y == 0 (Hor+ invariant)");
+
+    // 3. Exact CS2 w2s matrix passthrough takes precedence when has_w2s is set
+    CameraState cam_exact = cam;
+    cam_exact.has_w2s = true;
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) cam_exact.w2s[r][c] = m[r][c];
+    }
+    cam_exact.fov = 30.0; // must be ignored when has_w2s == true
+    double m2[4][4];
+    CampathDrawer::build_world_to_screen(cam_exact, m2);
+    CHECK(CampathDrawer::world_to_screen(m2, 1920, 810, {100.0, -100.0 * expected_tan_h, 0.0}, sx, sy), "exact w2s passthrough");
+    CHECK_NEAR(sx, 1920.0, 1e-2, "exact w2s preserves CS2 matrix");
+
+    // 4. Near-plane clipping preserves segments crossing behind the camera
+    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+    CHECK(CampathDrawer::project_line_3d(m, 1920, 810, {-50.0, 0.0, 0.0}, {100.0, 0.0, 0.0}, x0, y0, x1, y1),
+          "line crossing near plane is clipped instead of dropped");
+    CHECK(std::isfinite(x0) && std::isfinite(y0) && std::isfinite(x1) && std::isfinite(y1), "clipped coords finite");
+
+    // 5. GPU vertex list generation produces valid triangles
+    g_campath.clear();
+    g_campath.add(1.0, CamPathValue(100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 90.0));
+    g_campath.add(2.0, CamPathValue(200.0, 50.0, 10.0, 0.0, 15.0, 0.0, 90.0));
+    g_campath_draw.enabled = true;
+    g_campath_draw.key_axis = true;
+    g_campath_draw.key_cam = true;
+    g_campath_draw.key_index = 24.0f;
+    std::vector<CampathVertex> verts;
+    g_campath_drawer.build_gpu_vertices(1920, 810, cam, 1.5, verts);
+    CHECK(!verts.empty() && (verts.size() % 3 == 0), "GPU vertices form non-empty triangle list");
+    for (const auto& v : verts) {
+        CHECK(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.a), "GPU vertex finite");
+    }
+    g_campath.clear();
+    g_campath_draw.enabled = false;
+}
+
 } // namespace
 
 int main() {
     test_quaternion_and_euler();
     test_campath_splines_and_commands();
     test_camio_and_fov_scaling();
+    test_campath_projection_and_gpu_verts();
 
     if (g_failures == 0) {
         std::printf("ALL CAMPATH & CAMIO TESTS PASSED\n");

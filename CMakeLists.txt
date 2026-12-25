@@ -113,10 +113,12 @@ if(HINAWW_BUILD_TESTS)
         src/hook/mirv_campath.cpp
         src/hook/mirv_camio.cpp
         src/hook/mirv_time.cpp
+        src/hook/campath_drawer.cpp
         src/hook/console.cpp
     )
     target_include_directories(test_campath PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_definitions(test_campath PRIVATE HINAWW_UNIT_TEST=1)
+    target_link_libraries(test_campath PRIVATE Threads::Threads)
     add_test(NAME campath COMMAND test_campath)
 
     add_executable(test_streams

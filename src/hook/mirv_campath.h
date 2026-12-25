@@ -11,11 +11,16 @@ struct CameraState {
     double pitch = 0.0;
     double yaw = 0.0;
     double roll = 0.0;
-    double fov = 90.0;
+    double fov = 90.0;         // 4:3 base FOV (1-to-1 with HLAE)
+    double aspect_ratio = 0.0; // CS2 CViewSetup::m_flAspectRatio (0 => width / height)
     int width = 1920;
     int height = 1080;
     float near_z = 7.0f;
     float far_z = 28000.0f;
+    bool has_w2s = false;
+    double w2s[4][4] = {};     // Exact CS2 WorldToScreenMatrix from CViewRender::MakeMatrices
+    bool has_proj = false;
+    double proj[4][4] = {};    // Exact CS2 ProjectionMatrix from CViewRender::MakeMatrices
 };
 
 struct CampathDrawSettings {
