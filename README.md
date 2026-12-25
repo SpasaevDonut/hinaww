@@ -1,4 +1,4 @@
-# HinaWW — HinaWW Is Not A Wine Wrapper
+# HinaWW - HinaWW Is Not A Wine Wrapper
 
 **HinaWW** (*HinaWW Is Not A Wine Wrapper*) is a Linux-native implementation of [HLAE (`AfxHookSource2`)](https://github.com/advancedfx/advancedfx) for **Counter-Strike 2** native Linux build.
 
