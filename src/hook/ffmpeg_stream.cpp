@@ -3,6 +3,7 @@
 #include "common/config.h"
 #include "common/string_tools.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -183,7 +184,7 @@ bool OutFfmpegStream::start_process(const ImageDesc& desc) {
             desc.width, desc.height, pixfmt, framerate_);
         auto parsed = split_command_line(expanded);
         if (parsed.empty()) {
-            error_ = true;
+            error_.store(true, std::memory_order_release);
             return false;
         }
         if (running_in_steam_runtime()) {
@@ -233,9 +234,16 @@ bool OutFfmpegStream::start_process(const ImageDesc& desc) {
     int fds[2];
     if (pipe2(fds, O_CLOEXEC) != 0) {
         console::warning("AFXERROR: Failed to create pipe for ffmpeg: %s\n", std::strerror(errno));
-        error_ = true;
+        error_.store(true, std::memory_order_release);
         return false;
     }
+
+#ifdef F_SETPIPE_SZ
+    // Enlarge pipe buffer (default Linux pipe is 64 KiB) to smooth out encoder bursts.
+    if (fcntl(fds[1], F_SETPIPE_SZ, 4 * 1024 * 1024) < 0) {
+        (void)fcntl(fds[1], F_SETPIPE_SZ, 1 * 1024 * 1024);
+    }
+#endif
 
     // Ignore SIGPIPE in parent so closed ffmpeg pipe returns EPIPE instead of killing CS2
     signal(SIGPIPE, SIG_IGN);
@@ -245,7 +253,7 @@ bool OutFfmpegStream::start_process(const ImageDesc& desc) {
         ::close(fds[0]);
         ::close(fds[1]);
         console::warning("AFXERROR: fork() failed for ffmpeg: %s\n", std::strerror(errno));
-        error_ = true;
+        error_.store(true, std::memory_order_release);
         return false;
     }
 
@@ -285,6 +293,8 @@ bool OutFfmpegStream::start_process(const ImageDesc& desc) {
     child_pid_ = pid;
     started_ = true;
     started_desc_ = desc;
+    stopping_ = false;
+    writer_thread_ = std::thread(&OutFfmpegStream::writer_loop, this);
     console::log_info("Started system ffmpeg (pid=%d): %s\n", static_cast<int>(pid), last_cmdline_.c_str());
     return true;
 }
@@ -295,7 +305,7 @@ bool OutFfmpegStream::write_all(const uint8_t* data, size_t len) {
         ssize_t w = ::write(pipe_fd_, data + off, len - off);
         if (w < 0) {
             if (errno == EINTR) continue;
-            error_ = true;
+            error_.store(true, std::memory_order_release);
             return false;
         }
         off += static_cast<size_t>(w);
@@ -303,23 +313,83 @@ bool OutFfmpegStream::write_all(const uint8_t* data, size_t len) {
     return true;
 }
 
-bool OutFfmpegStream::supply_frame(const std::shared_ptr<ImageBuffer>& frame) {
-    if (!frame || error_) return false;
-    if (!started_) {
-        if (!start_process(frame->desc)) return false;
+bool OutFfmpegStream::write_frame(const ImageBuffer& frame) {
+    const size_t row_bytes = static_cast<size_t>(frame.desc.width) * frame.desc.pixel_bytes();
+    if (frame.desc.pitch == row_bytes) {
+        return write_all(frame.data.data(), frame.data.size());
     }
-    const size_t row_bytes = static_cast<size_t>(frame->desc.width) * frame->desc.pixel_bytes();
-    if (frame->desc.pitch == row_bytes) {
-        return write_all(frame->data.data(), frame->data.size());
-    }
-    for (int y = 0; y < frame->desc.height; ++y) {
-        const uint8_t* row = frame->data.data() + static_cast<size_t>(y) * frame->desc.pitch;
+    for (int y = 0; y < frame.desc.height; ++y) {
+        const uint8_t* row = frame.data.data() + static_cast<size_t>(y) * frame.desc.pitch;
         if (!write_all(row, row_bytes)) return false;
     }
     return true;
 }
 
+void OutFfmpegStream::writer_loop() {
+    while (true) {
+        std::shared_ptr<ImageBuffer> frame;
+        {
+            std::unique_lock<std::mutex> lk(q_mutex_);
+            q_not_empty_.wait(lk, [this]() { return stopping_ || !queue_.empty(); });
+            if (queue_.empty()) break;
+            frame = std::move(queue_.front());
+            queue_.pop_front();
+            if (frame && queue_bytes_ >= frame->data.size()) {
+                queue_bytes_ -= frame->data.size();
+            } else if (queue_.empty()) {
+                queue_bytes_ = 0;
+            }
+            q_not_full_.notify_one();
+        }
+        if (frame && !error_.load(std::memory_order_acquire)) {
+            if (!write_frame(*frame)) {
+                std::lock_guard<std::mutex> lk(q_mutex_);
+                queue_.clear();
+                queue_bytes_ = 0;
+                q_not_full_.notify_all();
+                break;
+            }
+        }
+    }
+    if (pipe_fd_ >= 0) {
+        ::close(pipe_fd_);
+        pipe_fd_ = -1;
+    }
+}
+
+bool OutFfmpegStream::supply_frame(const std::shared_ptr<ImageBuffer>& frame) {
+    if (!frame || error_.load(std::memory_order_acquire)) return false;
+    if (!started_) {
+        if (!start_process(frame->desc)) return false;
+    }
+    const size_t frame_bytes = frame->data.size();
+    const size_t max_frames = std::clamp<size_t>(
+        frame_bytes > 0 ? (kMaxQueueBytes / frame_bytes) : kMaxQueuedFrames,
+        kMinQueuedFrames, kMaxQueuedFrames);
+
+    std::unique_lock<std::mutex> lk(q_mutex_);
+    q_not_full_.wait(lk, [this, max_frames]() {
+        return stopping_ || error_.load(std::memory_order_acquire) || queue_.size() < max_frames;
+    });
+    if (stopping_ || error_.load(std::memory_order_acquire)) return false;
+    queue_.push_back(frame);
+    queue_bytes_ += frame_bytes;
+    q_not_empty_.notify_one();
+    return true;
+}
+
+void OutFfmpegStream::begin_close() {
+    std::lock_guard<std::mutex> lk(q_mutex_);
+    stopping_ = true;
+    q_not_empty_.notify_all();
+    q_not_full_.notify_all();
+}
+
 void OutFfmpegStream::close() {
+    begin_close();
+    if (writer_thread_.joinable()) {
+        writer_thread_.join();
+    }
     if (pipe_fd_ >= 0) {
         ::close(pipe_fd_);
         pipe_fd_ = -1;
@@ -330,9 +400,15 @@ void OutFfmpegStream::close() {
         if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             console::warning("AFXWARNING: ffmpeg exited with status %d (cmd: %s)\n",
                              WIFEXITED(status) ? WEXITSTATUS(status) : -1, last_cmdline_.c_str());
-            error_ = true;
+            error_.store(true, std::memory_order_release);
         }
         child_pid_ = -1;
+    }
+    {
+        std::lock_guard<std::mutex> lk(q_mutex_);
+        queue_.clear();
+        queue_bytes_ = 0;
+        stopping_ = false;
     }
     started_ = false;
 }

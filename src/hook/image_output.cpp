@@ -516,7 +516,14 @@ bool OutMultiStream::supply_frame(const std::shared_ptr<ImageBuffer>& frame) {
     return ok;
 }
 
+void OutMultiStream::begin_close() {
+    for (auto& ch : children_) {
+        if (ch) ch->begin_close();
+    }
+}
+
 void OutMultiStream::close() {
+    begin_close();
     for (auto& ch : children_) {
         if (ch) ch->close();
     }
@@ -532,7 +539,14 @@ bool OutInterleaveStream::supply_frame(const std::shared_ptr<ImageBuffer>& frame
     return ch ? ch->supply_frame(frame) : false;
 }
 
+void OutInterleaveStream::begin_close() {
+    for (auto& ch : children_) {
+        if (ch) ch->begin_close();
+    }
+}
+
 void OutInterleaveStream::close() {
+    begin_close();
     for (auto& ch : children_) {
         if (ch) ch->close();
     }

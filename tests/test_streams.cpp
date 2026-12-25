@@ -423,6 +423,30 @@ void test_live_system_ffmpeg_encoding() {
     std::printf("  [FFmpeg live pipe] %s -> %lld bytes (encoded with %s)\n",
                 mp4.c_str(), static_cast<long long>(st.st_size), ffmpeg.c_str());
 
+    // Verify concurrent async FFmpeg writers with begin_close() / close() parallel shutdown.
+    std::string dir_a = dir + "/par_a";
+    std::string dir_b = dir + "/par_b";
+    OutputPathValues pv_a = pv;
+    pv_a.set_string(OPV_StreamPath, dir_a);
+    OutputPathValues pv_b = pv;
+    pv_b.set_string(OPV_StreamPath, dir_b);
+    auto stream_a = setting->create_stream(pv_a, 30.0, nullptr);
+    auto stream_b = setting->create_stream(pv_b, 30.0, nullptr);
+    CHECK(stream_a && stream_b, "parallel OutFfmpegStream pair created");
+    for (int f = 0; f < 10; ++f) {
+        auto img = std::make_shared<ImageBuffer>();
+        img->allocate(ImageFormat::BGRA, 160, 90);
+        std::fill(img->data.begin(), img->data.end(), static_cast<uint8_t>((f * 20) & 0xFF));
+        CHECK(stream_a->supply_frame(img), "supply frame to parallel stream A");
+        CHECK(stream_b->supply_frame(img), "supply frame to parallel stream B");
+    }
+    stream_a->begin_close();
+    stream_b->begin_close();
+    stream_a->close();
+    stream_b->close();
+    CHECK(file_exists_local(dir_a + "/video.mp4") && file_exists_local(dir_b + "/video.mp4"),
+          "parallel system ffmpeg streams produced both video.mp4 files");
+
     rm_rf(dir);
 }
 

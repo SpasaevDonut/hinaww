@@ -3,7 +3,12 @@
 #include "hook/image_output.h"
 
 #include <sys/types.h>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace hinaww {
@@ -41,14 +46,21 @@ public:
     ~OutFfmpegStream() override;
 
     bool supply_frame(const std::shared_ptr<ImageBuffer>& frame) override;
+    void begin_close() override;
     void close() override;
 
-    bool has_error() const { return error_; }
+    bool has_error() const { return error_.load(std::memory_order_acquire); }
     const std::string& last_cmdline() const { return last_cmdline_; }
 
 private:
     bool start_process(const ImageDesc& desc);
     bool write_all(const uint8_t* data, size_t len);
+    bool write_frame(const ImageBuffer& frame);
+    void writer_loop();
+
+    static constexpr size_t kMaxQueueBytes = 128u * 1024u * 1024u;
+    static constexpr size_t kMinQueuedFrames = 2;
+    static constexpr size_t kMaxQueuedFrames = 16;
 
     std::string output_file_;
     std::string stream_path_;
@@ -58,11 +70,19 @@ private:
     bool is_ex_template_ = false;
 
     bool started_ = false;
-    bool error_ = false;
+    std::atomic<bool> error_{false};
     int pipe_fd_ = -1;
     pid_t child_pid_ = -1;
     ImageDesc started_desc_{};
     std::string last_cmdline_;
+
+    std::mutex q_mutex_;
+    std::condition_variable q_not_empty_;
+    std::condition_variable q_not_full_;
+    std::deque<std::shared_ptr<ImageBuffer>> queue_;
+    size_t queue_bytes_ = 0;
+    bool stopping_ = false;
+    std::thread writer_thread_;
 };
 
 } // namespace hinaww

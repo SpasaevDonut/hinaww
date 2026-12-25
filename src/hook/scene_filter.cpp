@@ -21,6 +21,7 @@ namespace {
 std::shared_mutex g_pass_mutex;
 RenderPassSettings g_active_pass;
 bool g_has_active_pass = false;
+std::atomic<bool> g_filter_fast_active{false};
 
 VTableHook g_vh_base_desc;
 VTableHook g_vh_anim_desc;
@@ -262,6 +263,12 @@ void dispatch_draw_array(DescKind kind, VTableHook& hook,
     auto orig = hook.original<DrawArrayFn>();
     if (!orig) return;
 
+    const bool picker_on = g_ent_mat_picker.is_active();
+    if (!picker_on && !g_filter_fast_active.load(std::memory_order_acquire)) {
+        orig(pDesc, pRenderContext, pData, nCount, pSceneView, pSceneLayer, pUnk);
+        return;
+    }
+
     RenderPassSettings pass;
     bool has_pass = false;
     {
@@ -270,7 +277,6 @@ void dispatch_draw_array(DescKind kind, VTableHook& hook,
         if (has_pass) pass = g_active_pass;
     }
 
-    const bool picker_on = g_ent_mat_picker.is_active();
     const bool filter_active = picker_on || (has_pass && !pass.is_default_pass());
     if (!filter_active || !pData || nCount <= 0 || nCount > 65536) {
         orig(pDesc, pRenderContext, pData, nCount, pSceneView, pSceneLayer, pUnk);
@@ -776,8 +782,10 @@ void scene_filter_set_pass_settings(const RenderPassSettings* settings) {
     if (settings) {
         g_active_pass = *settings;
         g_has_active_pass = true;
+        g_filter_fast_active.store(!settings->is_default_pass(), std::memory_order_release);
     } else {
         g_has_active_pass = false;
+        g_filter_fast_active.store(false, std::memory_order_release);
     }
 }
 

@@ -93,6 +93,8 @@ class OutVideoStream {
 public:
     virtual ~OutVideoStream() = default;
     virtual bool supply_frame(const std::shared_ptr<ImageBuffer>& frame) = 0;
+    // Optional non-blocking shutdown trigger so multiple streams can flush concurrently before close().
+    virtual void begin_close() {}
     virtual void close() {}
 };
 
@@ -152,6 +154,7 @@ class OutMultiStream : public OutVideoStream {
 public:
     explicit OutMultiStream(std::vector<std::shared_ptr<OutVideoStream>> children);
     bool supply_frame(const std::shared_ptr<ImageBuffer>& frame) override;
+    void begin_close() override;
     void close() override;
 private:
     std::vector<std::shared_ptr<OutVideoStream>> children_;
@@ -161,6 +164,7 @@ class OutInterleaveStream : public OutVideoStream {
 public:
     explicit OutInterleaveStream(std::vector<std::shared_ptr<OutVideoStream>> children);
     bool supply_frame(const std::shared_ptr<ImageBuffer>& frame) override;
+    void begin_close() override;
     void close() override;
 private:
     std::vector<std::shared_ptr<OutVideoStream>> children_;
