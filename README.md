@@ -48,6 +48,7 @@ The launcher auto-detects your CS2 installation (scanning Steam `libraryfolders.
 - [docs/commands.md](docs/commands.md) — `mirv_*` command reference and native console autosuggest
 - [docs/recording.md](docs/recording.md) — Multi-pass stream recording, FFmpeg presets, depth capture, and isolated config folders
 - [docs/linux-oddities.md](docs/linux-oddities.md) — Linux/CS2 quirks and built-in mitigations (including the default-on `[SceneSystem]` shadow atlas console spam filter)
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Development rules, CS2 Linux invariants, and verification checklist
 
 ---
 
