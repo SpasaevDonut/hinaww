@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <mutex>
 #include <string>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -338,9 +339,13 @@ void install_source2client_hooks(void* client_iface) {
 
 // ---------------------------------------------------------------------------
 // ClientModeShared::OverrideView + CViewRender::MakeMatrices hooks
-// - OverrideView drives mirv_campath, mirv_camio, mirv_fov, mirv_input in
-//   exact 4:3 base FOV (1-to-1 with HLAE), undoing/reapplying CS2's Hor+
-//   ScaleFOVByWidthRatio at the end of OverrideView.
+// - Primary camera overrides (mirv_campath, mirv_camio, mirv_fov, mirv_input)
+//   run at the IsPlayingDemo() site inside OverrideView (matching upstream
+//   HLAE's CSetupView trampoline): CViewSetup::m_flFov (+0x498) is still
+//   unscaled 4:3 base FOV, and CS2 then computes m_flFovViewmodel (+0x49C)
+//   from it and applies Hor+ ScaleFOVByWidthRatio to both fields natively.
+// - OverrideView's entry/exit hook updates g_last_camera, Vulkan stream camera
+//   state, and cam export (and acts as a fallback if the demo site mismatches).
 // - MakeMatrices captures CS2's exact ProjectionMatrix (+0x218) and
 //   WorldToScreenMatrix (+0x298) immediately after CS2 builds them.
 // ---------------------------------------------------------------------------
@@ -349,14 +354,154 @@ InlineHook g_make_matrices_hook;
 using OverrideViewFn = void (*)(void* self, void* view_setup);
 using MakeMatricesFn = void (*)(void* self);
 
+bool g_demo_site_hooked = false;
+void** g_pp_engine_to_client = nullptr;
+
+struct PendingOverrideView {
+    bool valid = false;
+    void* view_setup = nullptr;
+    bool modified = false;
+    double fov_43 = 90.0;
+};
+thread_local PendingOverrideView g_pending_override_view;
+
 std::chrono::steady_clock::time_point g_last_cam_tp;
 bool g_has_cam_tp = false;
 
+bool call_orig_is_playing_demo() {
+    if (g_engine_client) {
+        return g_engine_client.is_playing_demo();
+    }
+    if (g_pp_engine_to_client && *g_pp_engine_to_client) {
+        cs2::EngineClientWrap ec(*g_pp_engine_to_client);
+        return ec.is_playing_demo();
+    }
+    return false;
+}
+
+bool apply_camera_overrides(CameraState& cam, bool& out_block_demo_override) {
+    auto now = std::chrono::steady_clock::now();
+    double cam_dt = 0.0;
+    if (g_has_cam_tp) {
+        cam_dt = std::chrono::duration<double>(now - g_last_cam_tp).count();
+        cam_dt = std::clamp(cam_dt, 0.0, 0.1);
+    }
+    if (!render_service_in_extra_pass()) {
+        g_last_cam_tp = now;
+        g_has_cam_tp = true;
+    }
+
+    // Apply overrides in exact upstream HLAE order (AfxHookSource2/main.cpp):
+    // 1. mirv_campath (camera spline)
+    // 2. mirv_camio (imported .cam file)
+    // 3. mirv_fov (FOV override)
+    // 4. mirv_input (free camera — takes over when camera mode active)
+    bool modified = false;
+    bool block_demo_override = false;
+    if (campath_eval_override(g_mirv_time.get_time(), cam)) {
+        modified = true;
+        block_demo_override = true;
+    }
+    if (auto* imp = g_mirv_camio.cam_import()) {
+        CamData cd{};
+        if (imp->get_cam_data(g_mirv_time.get_time(), cam.width, cam.height, cd)) {
+            cam.x = cd.x_pos;
+            cam.y = cd.y_pos;
+            cam.z = cd.z_pos;
+            cam.roll = cd.x_rot;
+            cam.pitch = cd.y_rot;
+            cam.yaw = cd.z_rot;
+            cam.fov = cd.fov;
+            modified = true;
+            block_demo_override = true;
+        }
+    }
+    if (mirv_fov_override(cam.fov)) {
+        modified = true;
+    }
+    if (g_mirv_input.apply_camera_override(render_service_in_extra_pass() ? 0.0 : cam_dt, cam)) {
+        modified = true;
+        block_demo_override = true;
+    }
+    out_block_demo_override = block_demo_override;
+    return modified;
+}
+
+bool hooked_override_view_demo_site(void* view_setup) {
+    if (!view_setup) return call_orig_is_playing_demo();
+
+    auto* vs = reinterpret_cast<uint8_t*>(view_setup);
+    const int32_t w = *reinterpret_cast<const int32_t*>(vs + cs2::offsets::CViewSetup_Width);
+    const int32_t h = *reinterpret_cast<const int32_t*>(vs + cs2::offsets::CViewSetup_Height);
+    const float raw_fov = *reinterpret_cast<const float*>(vs + cs2::offsets::CViewSetup_Fov);
+    auto* origin = reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_Origin);
+    auto* angles = reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_Angles);
+    const float near_z = *reinterpret_cast<const float*>(vs + cs2::offsets::CViewSetup_NearZ);
+    const float far_z = *reinterpret_cast<const float*>(vs + cs2::offsets::CViewSetup_FarZ);
+    const float raw_aspect = *reinterpret_cast<const float*>(vs + cs2::offsets::CViewSetup_AspectRatio);
+
+    // Viewport width/height can be filled later in OverrideView; reject explicitly tiny
+    // auxiliary views while still running when width/height are unset (0).
+    if ((w > 0 && w < 320) || (h > 0 && h < 240) ||
+        !std::isfinite(raw_fov) || raw_fov <= 1.0f || raw_fov >= 179.0f ||
+        !std::isfinite(origin[0]) || !std::isfinite(origin[1]) || !std::isfinite(origin[2])) {
+        return call_orig_is_playing_demo();
+    }
+
+    const int eff_w = (w >= 320) ? w : (g_last_camera.width >= 320 ? g_last_camera.width : 1920);
+    const int eff_h = (h >= 240) ? h : (g_last_camera.height >= 240 ? g_last_camera.height : 1080);
+    const double aspect = (raw_aspect > 0.01f && std::isfinite(raw_aspect))
+                              ? static_cast<double>(raw_aspect)
+                              : (static_cast<double>(eff_w) / static_cast<double>(eff_h));
+
+    CameraState cam;
+    cam.x = origin[0];
+    cam.y = origin[1];
+    cam.z = origin[2];
+    cam.pitch = angles[0];
+    cam.yaw = angles[1];
+    cam.roll = angles[2];
+    cam.fov = static_cast<double>(raw_fov);
+    cam.aspect_ratio = aspect;
+    cam.width = eff_w;
+    cam.height = eff_h;
+    if (near_z > 0.01f && std::isfinite(near_z)) cam.near_z = near_z;
+    if (far_z > near_z && std::isfinite(far_z)) cam.far_z = far_z;
+
+    bool block_demo_override = false;
+    const bool modified = apply_camera_overrides(cam, block_demo_override);
+    if (modified) {
+        origin[0] = static_cast<float>(cam.x);
+        origin[1] = static_cast<float>(cam.y);
+        origin[2] = static_cast<float>(cam.z);
+        angles[0] = static_cast<float>(cam.pitch);
+        angles[1] = static_cast<float>(cam.yaw);
+        angles[2] = static_cast<float>(cam.roll);
+        *reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_Fov) =
+            static_cast<float>(std::clamp(cam.fov, 1.0, 179.0));
+    }
+
+    g_pending_override_view.valid = true;
+    g_pending_override_view.view_setup = view_setup;
+    g_pending_override_view.modified = modified;
+    g_pending_override_view.fov_43 = std::clamp(cam.fov, 1.0, 179.0);
+
+    // Match upstream HLAE: block cl_demoviewoverride while a camera override owns the view.
+    return block_demo_override ? false : call_orig_is_playing_demo();
+}
+
 void hooked_override_view(void* self, void* view_setup) {
-    // 1. Let CS2 compute the complete player/demo/spectator camera into CViewSetup first.
+    g_pending_override_view.valid = false;
+
+    // 1. Let CS2 compute the complete player/demo/spectator camera into CViewSetup.
+    //    With g_demo_site_hooked active, overrides run inside orig() before CS2
+    //    derives m_flFovViewmodel and applies Hor+ scaling.
     if (auto orig = g_override_view_hook.trampoline<OverrideViewFn>()) {
         orig(self, view_setup);
     }
+
+    const PendingOverrideView pending = g_pending_override_view;
+    g_pending_override_view.valid = false;
 
     if (!view_setup) return;
 
@@ -378,15 +523,17 @@ void hooked_override_view(void* self, void* view_setup) {
     }
 
     // CS2 runs ScaleFOVByWidthRatio(fov_43, aspect * 0.75) right before returning from
-    // OverrideView whenever (m_nFlags & 2) == 0. Convert to 4:3 base FOV here so
-    // mirv_campath, mirv_fov, mirv_input, and mirv_camio match HLAE 1-to-1.
+    // OverrideView whenever (m_nFlags & 2) == 0. Convert to 4:3 base FOV here when needed.
     const double aspect = (raw_aspect > 0.01f && std::isfinite(raw_aspect))
                               ? static_cast<double>(raw_aspect)
                               : (static_cast<double>(w) / static_cast<double>(h));
     const bool fov_was_scaled = ((flags & 0x2u) == 0);
-    const double fov_43 = fov_was_scaled
-                              ? alien_swarm_inverse_fov_scaling(aspect, 1.0, static_cast<double>(raw_fov))
-                              : static_cast<double>(raw_fov);
+    const bool used_pending = pending.valid && pending.view_setup == view_setup;
+    const double fov_43 = (used_pending && pending.modified)
+                              ? pending.fov_43
+                              : (fov_was_scaled
+                                     ? alien_swarm_inverse_fov_scaling(aspect, 1.0, static_cast<double>(raw_fov))
+                                     : static_cast<double>(raw_fov));
 
     CameraState cam;
     cam.x = origin[0];
@@ -406,63 +553,43 @@ void hooked_override_view(void* self, void* view_setup) {
     if (!s_logged_view_setup.exchange(true)) {
         const char* dbg = std::getenv(kEnvDebug);
         if (dbg && std::strcmp(dbg, "1") == 0) {
-            console::log_info("[VIEWDBG] w=%d h=%d raw_fov=%.2f fov43=%.2f aspect=%.4f flags=0x%02x near=%.2f far=%.1f\n",
-                              w, h, raw_fov, fov_43, aspect, static_cast<unsigned>(flags), cam.near_z, cam.far_z);
+            const float raw_vm_fov = *reinterpret_cast<const float*>(vs + cs2::offsets::CViewSetup_FovViewmodel);
+            console::log_info("[VIEWDBG] w=%d h=%d raw_fov=%.2f raw_vm_fov=%.2f fov43=%.2f aspect=%.4f flags=0x%02x demo_site=%d near=%.2f far=%.1f\n",
+                              w, h, raw_fov, raw_vm_fov, fov_43, aspect, static_cast<unsigned>(flags),
+                              g_demo_site_hooked ? 1 : 0, cam.near_z, cam.far_z);
         }
     }
 
-    auto now = std::chrono::steady_clock::now();
-    double cam_dt = 0.0;
-    if (g_has_cam_tp) {
-        cam_dt = std::chrono::duration<double>(now - g_last_cam_tp).count();
-        cam_dt = std::clamp(cam_dt, 0.0, 0.1);
-    }
-    if (!render_service_in_extra_pass()) {
-        g_last_cam_tp = now;
-        g_has_cam_tp = true;
-    }
+    // Fallback path only if the IsPlayingDemo() call site patch did not install.
+    if (!g_demo_site_hooked) {
+        bool block_demo_override = false;
+        if (apply_camera_overrides(cam, block_demo_override)) {
+            origin[0] = static_cast<float>(cam.x);
+            origin[1] = static_cast<float>(cam.y);
+            origin[2] = static_cast<float>(cam.z);
+            angles[0] = static_cast<float>(cam.pitch);
+            angles[1] = static_cast<float>(cam.yaw);
+            angles[2] = static_cast<float>(cam.roll);
+            const double out_fov = fov_was_scaled
+                                       ? alien_swarm_fov_scaling(aspect, 1.0, cam.fov)
+                                       : cam.fov;
+            *reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_Fov) =
+                static_cast<float>(std::clamp(out_fov, 1.0, 179.0));
 
-    // Apply overrides in exact upstream HLAE order (AfxHookSource2/main.cpp):
-    // 1. mirv_campath (camera spline)
-    // 2. mirv_camio (imported .cam file)
-    // 3. mirv_fov (FOV override)
-    // 4. mirv_input (free camera — takes over when camera mode active)
-    bool modified = false;
-    if (campath_eval_override(g_mirv_time.get_time(), cam)) {
-        modified = true;
-    }
-    if (auto* imp = g_mirv_camio.cam_import()) {
-        CamData cd{};
-        if (imp->get_cam_data(g_mirv_time.get_time(), cam.width, cam.height, cd)) {
-            cam.x = cd.x_pos;
-            cam.y = cd.y_pos;
-            cam.z = cd.z_pos;
-            cam.roll = cd.x_rot;
-            cam.pitch = cd.y_rot;
-            cam.yaw = cd.z_rot;
-            cam.fov = cd.fov;
-            modified = true;
+            // Keep viewmodel FOV tracking camera FOV delta (matching CS2's max(vmFov - (pawnFov - fov), 5)).
+            auto* vm_fov_ptr = reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_FovViewmodel);
+            const float raw_vm_fov = *vm_fov_ptr;
+            if (std::isfinite(raw_vm_fov) && raw_vm_fov > 0.0f && raw_vm_fov < 179.0f) {
+                const double vm_fov_43 = fov_was_scaled
+                                             ? alien_swarm_inverse_fov_scaling(aspect, 1.0, static_cast<double>(raw_vm_fov))
+                                             : static_cast<double>(raw_vm_fov);
+                const double new_vm_fov_43 = std::max(vm_fov_43 + (cam.fov - fov_43), 5.0);
+                const double out_vm_fov = fov_was_scaled
+                                              ? alien_swarm_fov_scaling(aspect, 1.0, new_vm_fov_43)
+                                              : new_vm_fov_43;
+                *vm_fov_ptr = static_cast<float>(std::clamp(out_vm_fov, 1.0, 179.0));
+            }
         }
-    }
-    if (mirv_fov_override(cam.fov)) {
-        modified = true;
-    }
-    if (g_mirv_input.apply_camera_override(render_service_in_extra_pass() ? 0.0 : cam_dt, cam)) {
-        modified = true;
-    }
-
-    if (modified) {
-        origin[0] = static_cast<float>(cam.x);
-        origin[1] = static_cast<float>(cam.y);
-        origin[2] = static_cast<float>(cam.z);
-        angles[0] = static_cast<float>(cam.pitch);
-        angles[1] = static_cast<float>(cam.yaw);
-        angles[2] = static_cast<float>(cam.roll);
-        const double out_fov = fov_was_scaled
-                                   ? alien_swarm_fov_scaling(aspect, 1.0, cam.fov)
-                                   : cam.fov;
-        *reinterpret_cast<float*>(vs + cs2::offsets::CViewSetup_Fov) =
-            static_cast<float>(std::clamp(out_fov, 1.0, 179.0));
     }
 
     g_last_camera = cam;
@@ -483,6 +610,48 @@ void hooked_override_view(void* self, void* view_setup) {
             exp->write_frame(static_cast<double>(cam.width), static_cast<double>(cam.height), cd);
         }
     }
+}
+
+bool install_override_view_demo_site_hook() {
+    if (!g_addrs.client_setup_view_demo_site) return false;
+    auto* site = reinterpret_cast<uint8_t*>(g_addrs.client_setup_view_demo_site);
+    constexpr uint8_t kDemoSiteMid[12] = {
+        0x48, 0x8B, 0x38,                   // mov rdi, [rax]
+        0x48, 0x8B, 0x07,                   // mov rax, [rdi]
+        0xFF, 0x90, 0x50, 0x01, 0x00, 0x00, // call [rax+0x150] (IsPlayingDemo)
+    };
+    if (site[0] != 0x48 || site[1] != 0x8D || site[2] != 0x05 ||
+        std::memcmp(site + 7, kDemoSiteMid, sizeof(kDemoSiteMid)) != 0 ||
+        site[19] != 0x84 || site[20] != 0xC0) {
+        console::log_info("WARN: OverrideView IsPlayingDemo site bytes mismatch @ %p; using post-OverrideView fallback\n",
+                          site);
+        return false;
+    }
+
+    int32_t disp = 0;
+    std::memcpy(&disp, site + 3, sizeof(disp));
+    g_pp_engine_to_client = reinterpret_cast<void**>(site + 7 + disp);
+
+    uint8_t patch[19] = {
+        0x4C, 0x89, 0xF7,                               // mov rdi, r14 (CViewSetup*)
+        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,             // movabs rax, &hooked_override_view_demo_site
+        0xFF, 0xD0,                                     // call rax
+        0x90, 0x90, 0x90, 0x90,                         // nop x4
+    };
+    const uintptr_t fn_addr = reinterpret_cast<uintptr_t>(&hooked_override_view_demo_site);
+    std::memcpy(patch + 5, &fn_addr, sizeof(fn_addr));
+
+    if (!set_mem_prot(site, sizeof(patch), PROT_READ | PROT_WRITE | PROT_EXEC)) {
+        console::log_info("ERROR: Failed to unprotect OverrideView IsPlayingDemo site @ %p\n", site);
+        return false;
+    }
+    std::memcpy(site, patch, sizeof(patch));
+    __builtin___clear_cache(reinterpret_cast<char*>(site), reinterpret_cast<char*>(site + sizeof(patch)));
+    set_mem_prot(site, sizeof(patch), PROT_READ | PROT_EXEC);
+
+    g_demo_site_hooked = true;
+    console::log_info("Hooked OverrideView IsPlayingDemo site @ %p\n", site);
+    return true;
 }
 
 void hooked_make_matrices(void* self) {
@@ -558,9 +727,11 @@ void hooked_make_matrices(void* self) {
 
 void install_view_render_hook() {
     if (g_view_render_hooked.load()) return;
-    if (!g_addrs.client_setup_view && !g_addrs.client_view_render_make_matrices) return;
+    if (!g_addrs.client_setup_view && !g_addrs.client_setup_view_demo_site &&
+        !g_addrs.client_view_render_make_matrices) return;
     if (g_view_render_hooked.exchange(true)) return;
 
+    install_override_view_demo_site_hook();
     if (g_addrs.client_setup_view) {
         if (g_override_view_hook.install(reinterpret_cast<void*>(g_addrs.client_setup_view),
                                          reinterpret_cast<void*>(&hooked_override_view))) {

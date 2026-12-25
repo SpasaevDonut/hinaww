@@ -55,7 +55,7 @@ Under Wayland compositors (Niri, Sway, Hyprland, GNOME, KDE) running CS2 via XWa
 On Linux CS2, `ClientModeShared::OverrideView` runs `ScaleFOVByWidthRatio(fov_43, aspect * 0.75)` before returning, leaving the already aspect-scaled horizontal FOV in `CViewSetup::m_flFov` (`106.26°` on 16:9, `121.28°` on 21:9/ultrawide) rather than the 4:3 base FOV (`90°`).
 
 ### Mitigation
-- HinaWW undoes/reapplies CS2's Hor+ scaling around camera overrides so `mirv_campath`, `mirv_fov`, `mirv_input`, and `mirv_camio` operate strictly in **4:3 base FOV**, keeping `.xml` campath files and `.cam` exports 100% interchangeable with Windows HLAE across all aspect ratios.
+- HinaWW intercepts `ClientModeShared::OverrideView` at the `IsPlayingDemo()` call site (matching upstream HLAE) before CS2 derives `m_flFovViewmodel` (`+0x49C`) and applies Hor+ scaling to both camera and viewmodel FOV. `mirv_campath`, `mirv_fov`, `mirv_input`, and `mirv_camio` operate strictly in **4:3 base FOV**, keeping viewmodel FOV synced with `mirv_fov` and keeping `.xml` campath files and `.cam` exports 100% interchangeable with Windows HLAE across all aspect ratios.
 - HinaWW hooks `CViewRender::MakeMatrices` (`vt[4]`) to capture CS2's exact `ProjectionMatrix` (`+0x218`) and `WorldToScreenMatrix` (`+0x298`) and tags them onto each `SoftwareCommandList` (`SWCL::Commit` -> `ExecuteCommandStream`), keeping campath markers locked pixel-for-pixel to 3D geometry with zero frame lag.
 
 ---

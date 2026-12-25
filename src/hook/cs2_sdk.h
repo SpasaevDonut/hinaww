@@ -261,6 +261,7 @@ namespace offsets {
     inline constexpr ptrdiff_t CViewSetup_Width = 0x430;
     inline constexpr ptrdiff_t CViewSetup_Height = 0x438;
     inline constexpr ptrdiff_t CViewSetup_Fov = 0x498;
+    inline constexpr ptrdiff_t CViewSetup_FovViewmodel = 0x49C;
     inline constexpr ptrdiff_t CViewSetup_Origin = 0x4A0;
     inline constexpr ptrdiff_t CViewSetup_Angles = 0x4B8;
     inline constexpr ptrdiff_t CViewSetup_NearZ = 0x4C4;

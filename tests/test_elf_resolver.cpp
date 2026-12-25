@@ -2,6 +2,7 @@
 #include "hook/linux_hooks.h"
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <sys/stat.h>
 
@@ -65,7 +66,21 @@ int main() {
         CHECK(g_addrs.client_source2client_vtable != nullptr, "CSource2Client vtable");
         CHECK(g_addrs.client_view_render_vtable != nullptr, "CViewRender vtable");
         CHECK(g_addrs.client_view_render_make_matrices != 0, "CViewRender::MakeMatrices");
-        CHECK(g_addrs.client_setup_view != 0, "CViewRender::SetUpView");
+        CHECK(g_addrs.client_setup_view != 0, "ClientModeShared::OverrideView");
+        CHECK(g_addrs.client_setup_view_demo_site != 0, "OverrideView IsPlayingDemo site");
+        if (g_addrs.client_setup_view_demo_site != 0) {
+            uint8_t site[21] = {};
+            constexpr uint8_t kMid[12] = {
+                0x48, 0x8B, 0x38, 0x48, 0x8B, 0x07,
+                0xFF, 0x90, 0x50, 0x01, 0x00, 0x00,
+            };
+            CHECK(mod.read_bytes(g_addrs.client_setup_view_demo_site, site, sizeof(site)),
+                  "read OverrideView IsPlayingDemo site bytes");
+            CHECK(site[0] == 0x48 && site[1] == 0x8D && site[2] == 0x05 &&
+                      std::memcmp(site + 7, kMid, sizeof(kMid)) == 0 &&
+                      site[19] == 0x84 && site[20] == 0xC0,
+                  "OverrideView IsPlayingDemo site signature");
+        }
         CHECK(g_addrs.client_smoke_vol_desc_vtable != nullptr, "CSmokeVolumeSceneObjectDesc vtable");
     }
 
