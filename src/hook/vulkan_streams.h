@@ -213,6 +213,8 @@ private:
                                  ReadbackSlot& slot, size_t min_bytes);
     bool ensure_depth_out_target(VkDevice device, VkPhysicalDevice phys_dev,
                                  uint32_t width, uint32_t height);
+    bool ensure_depth_resolve_target(VkDevice device, VkPhysicalDevice phys_dev,
+                                     uint32_t width, uint32_t height);
     void drain_ring_slot_locked(ReadbackSlot& slot);
     void flush_pending_readbacks_locked();
     void log_recording_perf_stats_locked(double capture_s, double close_s) const;
@@ -296,6 +298,11 @@ private:
     VkImageView vk_depth_out_view_ = VK_NULL_HANDLE;
     uint32_t vk_depth_out_w_ = 0;
     uint32_t vk_depth_out_h_ = 0;
+    VkImage vk_depth_resolve_img_ = VK_NULL_HANDLE;
+    VkDeviceMemory vk_depth_resolve_mem_ = VK_NULL_HANDLE;
+    VkImageView vk_depth_resolve_view_ = VK_NULL_HANDLE;
+    uint32_t vk_depth_resolve_w_ = 0;
+    uint32_t vk_depth_resolve_h_ = 0;
     std::vector<float> cpu_depth_scratch_;
     std::vector<float> cpu_depth_resampled_;
     RecordingPerfStats perf_stats_{};

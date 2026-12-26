@@ -1,6 +1,7 @@
 #include "common/string_tools.h"
 #include "hook/console.h"
 #include "hook/cs2_sdk.h"
+#include "hook/depth_shader_spv.h"
 #include "hook/ffmpeg_stream.h"
 #include "hook/image_output.h"
 #include "hook/output_path.h"
@@ -185,6 +186,35 @@ void test_depth_linearization() {
     CHECK(out.desc.format == ImageFormat::ZFloat, "Depth24ZIP -> ZFloat");
     float z24 = *reinterpret_cast<const float*>(out.data.data());
     CHECK_NEAR(z24, 0.5, 0.01, "Depth24ZIP normalized midpoint ~0.5");
+
+    // Verify Dithered channel produces monochrome BGRA matching HLAE afx_depth_ps_5_0.acs grid
+    st.capture_type = StreamCaptureType::DepthRgb;
+    st.depth_mode = StreamDepthMode::PyramidalLinear;
+    st.depth_channels = StreamDepthChannels::Dithered;
+    st.depth_val = 4096.0f;
+    st.depth_val_max = 0.0f;
+    std::vector<float> flat_depth(16 * 16, raw_near_obj);
+    linearize_depth_buffer(flat_depth.data(), 16, 16, near_z, far_z, st, out);
+    bool mono_ok = true;
+    for (size_t p = 0; p < 16 * 16; ++p) {
+        if (out.data[p * 4 + 0] != out.data[p * 4 + 1] ||
+            out.data[p * 4 + 1] != out.data[p * 4 + 2] ||
+            out.data[p * 4 + 3] != 255) {
+            mono_ok = false;
+            break;
+        }
+    }
+    CHECK(mono_ok, "Dithered depth outputs pure monochrome BGRA (R==G==B, A==255)");
+
+    // Verify all precompiled SPIR-V 1.5 depth shader modules (1x, MSAA min-resolve, EXR R32F resolve)
+    CHECK(vk_spv::kDepthPreviewVert[0] == 0x07230203u && vk_spv::kDepthPreviewVert[1] == 0x00010500u,
+          "kDepthPreviewVert valid SPIR-V 1.5 header");
+    CHECK(vk_spv::kDepthPreviewFrag[0] == 0x07230203u && vk_spv::kDepthPreviewFrag[1] == 0x00010500u,
+          "kDepthPreviewFrag valid SPIR-V 1.5 header");
+    CHECK(vk_spv::kDepthPreviewMsFrag[0] == 0x07230203u && vk_spv::kDepthPreviewMsFrag[1] == 0x00010500u,
+          "kDepthPreviewMsFrag valid SPIR-V 1.5 header");
+    CHECK(vk_spv::kDepthResolveMinMsFrag[0] == 0x07230203u && vk_spv::kDepthResolveMinMsFrag[1] == 0x00010500u,
+          "kDepthResolveMinMsFrag valid SPIR-V 1.5 header");
 }
 
 void test_scene_filter_and_picker() {

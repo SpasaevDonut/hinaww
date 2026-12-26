@@ -260,6 +260,7 @@ struct DeviceState {
     PFN_vkEndCommandBuffer end_cmd_buf = nullptr;
     PFN_vkResetCommandBuffer reset_cmd_buf = nullptr;
     PFN_vkCmdPipelineBarrier cmd_pipeline_barrier = nullptr;
+    PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2 = nullptr;
     PFN_vkCmdCopyImage cmd_copy_image = nullptr;
     PFN_vkCmdCopyImageToBuffer cmd_copy_image_to_buffer = nullptr;
     PFN_vkCmdCopyBufferToImage cmd_copy_buffer_to_image = nullptr;
@@ -315,6 +316,8 @@ struct DeviceState {
         bool ready = false;
         VkShaderModule vert_mod = VK_NULL_HANDLE;
         VkShaderModule frag_mod = VK_NULL_HANDLE;
+        VkShaderModule frag_ms_mod = VK_NULL_HANDLE;
+        VkShaderModule frag_resolve_ms_mod = VK_NULL_HANDLE;
         VkSampler sampler = VK_NULL_HANDLE;
         VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
         VkDescriptorPool desc_pool = VK_NULL_HANDLE;
@@ -340,6 +343,12 @@ struct DeviceState {
     } campath_gpu;
 };
 
+enum class DepthShaderKind : uint32_t {
+    Sample1x = 0,
+    SampleMs = 1,
+    ResolveMinMs = 2,
+};
+
 struct DepthPreviewPushConstants {
     float near_z;
     float far_z;
@@ -354,7 +363,7 @@ struct DepthPreviewPushConstants {
     int32_t depth_mode;
     int32_t depth_channels;
     int32_t is_srgb;
-    int32_t pad0;
+    int32_t sample_count;
     int32_t pad1;
     int32_t pad2;
 };
@@ -429,6 +438,16 @@ std::atomic<PFN_vkCmdClearAttachments> g_pfn_cmd_clear_attachments{nullptr};
 std::atomic<PFN_vkCmdResolveImage> g_pfn_cmd_resolve_image{nullptr};
 std::atomic<PFN_vkCmdBeginRenderPass> g_pfn_cmd_begin_render_pass{nullptr};
 std::atomic<PFN_vkCmdBeginRenderPass2> g_pfn_cmd_begin_render_pass2{nullptr};
+std::atomic<PFN_vkCmdPipelineBarrier> g_pfn_cmd_pipeline_barrier{nullptr};
+std::atomic<PFN_vkCmdPipelineBarrier2> g_pfn_cmd_pipeline_barrier2{nullptr};
+
+// Lock-free layout & aspect tracking for active 3D scene depth images (updated on vkCmdPipelineBarrier/2)
+std::atomic<uint64_t> g_tracked_msaa_handle{0};
+std::atomic<int> g_tracked_msaa_layout{static_cast<int>(VK_IMAGE_LAYOUT_UNDEFINED)};
+std::atomic<uint32_t> g_tracked_msaa_aspect{0};
+std::atomic<uint64_t> g_tracked_1x_handle{0};
+std::atomic<int> g_tracked_1x_layout{static_cast<int>(VK_IMAGE_LAYOUT_UNDEFINED)};
+std::atomic<uint32_t> g_tracked_1x_aspect{0};
 
 PFN_vkVoidFunction VKAPI_CALL my_vkGetDeviceProcAddr(VkDevice device, const char* name) {
     return hook_vkGetDeviceProcAddr(device, name, g_real_gdpa);
@@ -441,6 +460,8 @@ struct TrackedDepth {
     uint32_t height = 0;
     VkImageLayout layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     int priority = 0;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkImageAspectFlags aspect = 0;
 };
 
 struct SnapshotImage {
@@ -451,6 +472,7 @@ struct SnapshotImage {
     uint32_t width = 0;
     uint32_t height = 0;
     VkImageUsageFlags usage = 0;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
 };
 
 struct PassConfig {
@@ -500,6 +522,8 @@ struct EndDepthPreviewJob {
     VkImage depth_img = VK_NULL_HANDLE;
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
     VkImageLayout depth_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    VkImageAspectFlags depth_aspect = 0;
+    VkSampleCountFlagBits depth_samples = VK_SAMPLE_COUNT_1_BIT;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
     VkDescriptorSet desc_set = VK_NULL_HANDLE;
@@ -538,6 +562,9 @@ bool g_gpu_campath_drawn_since_present = false;
 VkImage g_last_main_depth = VK_NULL_HANDLE;
 VkFormat g_last_main_depth_format = VK_FORMAT_UNDEFINED;
 TrackedDepth g_tracked_depth;
+TrackedDepth g_tracked_msaa_depth;
+bool g_frame_used_msaa_depth = false;
+bool g_last_frame_used_msaa_depth = false;
 std::vector<PassConfig> g_pass_configs;
 std::vector<PassSnapshots> g_pass_snaps;
 std::vector<SnapshotImage> g_retired_snaps;
@@ -592,12 +619,16 @@ void remove_depth_binding_locked(DeviceState& ds, VkImage image) {
     ds.depth_gpu.depth_bindings.erase(bit);
 }
 
+bool is_depth_format(VkFormat fmt);
+
 bool ensure_snapshot_image_locked(DeviceState& ds, SnapshotImage& snap,
                                   VkFormat fmt, uint32_t w, uint32_t h,
-                                  VkImageUsageFlags extra_usage = 0) {
+                                  VkImageUsageFlags extra_usage = 0,
+                                  VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT) {
     if (w == 0 || h == 0 || fmt == VK_FORMAT_UNDEFINED) return false;
     if (snap.image != VK_NULL_HANDLE && snap.device == ds.device &&
         snap.format == fmt && snap.width == w && snap.height == h &&
+        snap.samples == samples &&
         (extra_usage == 0 || (snap.usage & extra_usage) == extra_usage)) {
         return true;
     }
@@ -614,9 +645,13 @@ bool ensure_snapshot_image_locked(DeviceState& ds, SnapshotImage& snap,
     ici.extent = {w, h, 1};
     ici.mipLevels = 1;
     ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.samples = samples;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    const VkImageUsageFlags base_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const VkImageUsageFlags base_usage =
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        ((samples != VK_SAMPLE_COUNT_1_BIT && is_depth_format(fmt))
+             ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+             : static_cast<VkImageUsageFlags>(0));
     ici.usage = base_usage | extra_usage;
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -652,7 +687,7 @@ bool ensure_snapshot_image_locked(DeviceState& ds, SnapshotImage& snap,
         if (ds.destroy_image) ds.destroy_image(ds.device, img, nullptr);
         return false;
     }
-    snap = {ds.device, img, mem, fmt, w, h, ici.usage};
+    snap = {ds.device, img, mem, fmt, w, h, ici.usage, samples};
     return true;
 }
 
@@ -727,6 +762,22 @@ bool ensure_depth_gpu_ready_locked(DeviceState& ds) {
         return false;
     }
 
+    VkShaderModuleCreateInfo fmci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    fmci.codeSize = sizeof(vk_spv::kDepthPreviewMsFrag);
+    fmci.pCode = vk_spv::kDepthPreviewMsFrag;
+    if (VkResult r = ds.create_shader_module(ds.device, &fmci, nullptr, &g.frag_ms_mod); r != VK_SUCCESS) {
+        console::log_info("GPU depth preview init warning: create_shader_module(frag_ms) err=%d\n", static_cast<int>(r));
+        g.frag_ms_mod = VK_NULL_HANDLE;
+    }
+
+    VkShaderModuleCreateInfo frci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    frci.codeSize = sizeof(vk_spv::kDepthResolveMinMsFrag);
+    frci.pCode = vk_spv::kDepthResolveMinMsFrag;
+    if (VkResult r = ds.create_shader_module(ds.device, &frci, nullptr, &g.frag_resolve_ms_mod); r != VK_SUCCESS) {
+        console::log_info("GPU depth preview init warning: create_shader_module(frag_resolve_ms) err=%d\n", static_cast<int>(r));
+        g.frag_resolve_ms_mod = VK_NULL_HANDLE;
+    }
+
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = VK_FILTER_NEAREST;
     sci.minFilter = VK_FILTER_NEAREST;
@@ -783,10 +834,19 @@ bool ensure_depth_gpu_ready_locked(DeviceState& ds) {
     return true;
 }
 
-VkPipeline get_or_create_depth_pipeline_locked(DeviceState& ds, VkFormat color_fmt, VkSampleCountFlagBits samples) {
+VkPipeline get_or_create_depth_pipeline_locked(DeviceState& ds, VkFormat color_fmt,
+                                               VkSampleCountFlagBits samples,
+                                               DepthShaderKind kind = DepthShaderKind::Sample1x) {
     if (!ensure_depth_gpu_ready_locked(ds)) return VK_NULL_HANDLE;
     auto& g = ds.depth_gpu;
-    const uint64_t key = (static_cast<uint64_t>(color_fmt) << 32) | static_cast<uint64_t>(samples);
+    VkShaderModule fmod = g.frag_mod;
+    if (kind == DepthShaderKind::SampleMs) fmod = g.frag_ms_mod;
+    else if (kind == DepthShaderKind::ResolveMinMs) fmod = g.frag_resolve_ms_mod;
+    if (fmod == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(color_fmt)) << 32) |
+                         (static_cast<uint64_t>(samples) << 4) |
+                         static_cast<uint64_t>(kind);
     if (auto it = g.pipelines.find(key); it != g.pipelines.end()) return it->second;
 
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -796,7 +856,7 @@ VkPipeline get_or_create_depth_pipeline_locked(DeviceState& ds, VkFormat color_f
     stages[0].pName = "main";
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = g.frag_mod;
+    stages[1].module = fmod;
     stages[1].pName = "main";
 
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -817,8 +877,10 @@ VkPipeline get_or_create_depth_pipeline_locked(DeviceState& ds, VkFormat color_f
     ms.rasterizationSamples = samples;
 
     VkPipelineColorBlendAttachmentState cb_att{};
-    cb_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    cb_att.colorWriteMask = (kind == DepthShaderKind::ResolveMinMs)
+                                ? VK_COLOR_COMPONENT_R_BIT
+                                : (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                   VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = 1;
     cb.pAttachments = &cb_att;
@@ -885,7 +947,7 @@ VkDescriptorSet get_or_create_depth_binding_locked(DeviceState& ds, VkImage dept
     VkDescriptorImageInfo dii{};
     dii.sampler = g.sampler;
     dii.imageView = view;
-    dii.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
     VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     wds.dstSet = set;
@@ -1142,6 +1204,75 @@ bool is_depth_format(VkFormat fmt) {
            fmt == VK_FORMAT_D16_UNORM;
 }
 
+VkImageAspectFlags depth_barrier_aspect(VkFormat fmt, VkImageLayout lay,
+                                        VkImageAspectFlags tracked_aspect = 0) {
+    if (!is_depth_stencil_format(fmt)) return VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (lay == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
+        lay == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) {
+        return VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+    if (lay == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+        lay == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+        lay == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
+        lay == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL) {
+        return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    if (tracked_aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+        return VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+    return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+}
+
+TrackedDepth select_1x_depth_locked(VkImageUsageFlags* out_usage = nullptr) {
+    TrackedDepth td = g_tracked_depth;
+    if (td.image != VK_NULL_HANDLE) {
+        const auto live_lay = static_cast<VkImageLayout>(g_tracked_1x_layout.load(std::memory_order_acquire));
+        if (live_lay != VK_IMAGE_LAYOUT_UNDEFINED) {
+            td.layout = live_lay;
+        }
+        td.aspect = static_cast<VkImageAspectFlags>(g_tracked_1x_aspect.load(std::memory_order_acquire));
+        if (out_usage) {
+            auto it = g_images.find(td.image);
+            *out_usage = (it != g_images.end()) ? it->second.usage : 0;
+        }
+    } else {
+        for (const auto& kv : g_depth_images) {
+            if (kv.second.samples == VK_SAMPLE_COUNT_1_BIT &&
+                kv.second.width >= 320 && kv.second.height >= 240) {
+                td = {kv.second.image, kv.second.format, kv.second.width, kv.second.height,
+                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, 1, VK_SAMPLE_COUNT_1_BIT, 0};
+                if (out_usage) *out_usage = kv.second.usage;
+                break;
+            }
+        }
+    }
+    if (td.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        td.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    }
+    return td;
+}
+
+TrackedDepth select_active_depth_locked(VkImageUsageFlags* out_usage = nullptr) {
+    if (g_tracked_msaa_depth.image != VK_NULL_HANDLE &&
+        (g_frame_used_msaa_depth || g_last_frame_used_msaa_depth)) {
+        auto it = g_images.find(g_tracked_msaa_depth.image);
+        if (it != g_images.end() && (it->second.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
+            TrackedDepth td = g_tracked_msaa_depth;
+            const auto live_lay = static_cast<VkImageLayout>(g_tracked_msaa_layout.load(std::memory_order_acquire));
+            if (live_lay != VK_IMAGE_LAYOUT_UNDEFINED) {
+                td.layout = live_lay;
+            }
+            td.aspect = static_cast<VkImageAspectFlags>(g_tracked_msaa_aspect.load(std::memory_order_acquire));
+            if (td.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                td.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            }
+            if (out_usage) *out_usage = it->second.usage;
+            return td;
+        }
+    }
+    return select_1x_depth_locked(out_usage);
+}
+
 VkResult VKAPI_CALL my_vkCreateDevice(VkPhysicalDevice physicalDevice,
                                       const VkDeviceCreateInfo* pCreateInfo,
                                       const VkAllocationCallbacks* pAllocator,
@@ -1223,6 +1354,9 @@ VkResult VKAPI_CALL my_vkCreateDevice(VkPhysicalDevice physicalDevice,
         ds.end_cmd_buf = reinterpret_cast<PFN_vkEndCommandBuffer>(load("vkEndCommandBuffer"));
         ds.reset_cmd_buf = reinterpret_cast<PFN_vkResetCommandBuffer>(load("vkResetCommandBuffer"));
         ds.cmd_pipeline_barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(load("vkCmdPipelineBarrier"));
+        ds.cmd_pipeline_barrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(load("vkCmdPipelineBarrier2"));
+        if (!ds.cmd_pipeline_barrier2)
+            ds.cmd_pipeline_barrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(load("vkCmdPipelineBarrier2KHR"));
         ds.cmd_copy_image = reinterpret_cast<PFN_vkCmdCopyImage>(load("vkCmdCopyImage"));
         ds.cmd_copy_image_to_buffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(load("vkCmdCopyImageToBuffer"));
         ds.cmd_copy_buffer_to_image = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(load("vkCmdCopyBufferToImage"));
@@ -1275,6 +1409,8 @@ VkResult VKAPI_CALL my_vkCreateDevice(VkPhysicalDevice physicalDevice,
         g_pfn_cmd_resolve_image.store(ds.cmd_resolve_image, std::memory_order_release);
         g_pfn_cmd_begin_render_pass.store(ds.cmd_begin_render_pass, std::memory_order_release);
         g_pfn_cmd_begin_render_pass2.store(ds.cmd_begin_render_pass2, std::memory_order_release);
+        g_pfn_cmd_pipeline_barrier.store(ds.cmd_pipeline_barrier, std::memory_order_release);
+        g_pfn_cmd_pipeline_barrier2.store(ds.cmd_pipeline_barrier2, std::memory_order_release);
 
         g_devices[*pDevice] = std::move(ds);
         console::log_info("Vulkan device created & hooked (device=%p, family=%u)\n",
@@ -1389,7 +1525,30 @@ VkResult VKAPI_CALL my_vkCreateImage(VkDevice device, const VkImageCreateInfo* p
 
     VkImageUsageFlags actual_usage = pCreateInfo ? pCreateInfo->usage : 0;
     VkResult res;
-    if (depth || fullres_r32f || fullres_sdr) {
+    if (depth) {
+        // Ensure both SAMPLED (for GPU depth linearization / MSAA min-resolve) and TRANSFER_SRC
+        // (for multi-pass snapshots & 1x EXR readback) are enabled on full-res depth images.
+        VkImageCreateInfo mod = *pCreateInfo;
+        mod.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        res = real_fn(device, &mod, pAllocator, pImage);
+        if (res == VK_SUCCESS) {
+            actual_usage = mod.usage;
+        } else {
+            mod.usage = pCreateInfo->usage | VK_IMAGE_USAGE_SAMPLED_BIT;
+            res = real_fn(device, &mod, pAllocator, pImage);
+            if (res == VK_SUCCESS) {
+                actual_usage = mod.usage;
+            } else {
+                mod.usage = pCreateInfo->usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                res = real_fn(device, &mod, pAllocator, pImage);
+                if (res == VK_SUCCESS) {
+                    actual_usage = mod.usage;
+                } else {
+                    res = real_fn(device, pCreateInfo, pAllocator, pImage);
+                }
+            }
+        }
+    } else if (fullres_r32f || fullres_sdr) {
         VkImageCreateInfo mod = *pCreateInfo;
         mod.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         res = real_fn(device, &mod, pAllocator, pImage);
@@ -1441,7 +1600,18 @@ void VKAPI_CALL my_vkDestroyImage(VkDevice device, VkImage image, const VkAlloca
         g_images.erase(image);
         g_depth_images.erase(image);
         if (g_last_main_depth == image) g_last_main_depth = VK_NULL_HANDLE;
-        if (g_tracked_depth.image == image) g_tracked_depth = TrackedDepth{};
+        if (g_tracked_depth.image == image) {
+            g_tracked_depth = TrackedDepth{};
+            g_tracked_1x_handle.store(0, std::memory_order_release);
+            g_tracked_1x_layout.store(static_cast<int>(VK_IMAGE_LAYOUT_UNDEFINED), std::memory_order_release);
+            g_tracked_1x_aspect.store(0, std::memory_order_release);
+        }
+        if (g_tracked_msaa_depth.image == image) {
+            g_tracked_msaa_depth = TrackedDepth{};
+            g_tracked_msaa_handle.store(0, std::memory_order_release);
+            g_tracked_msaa_layout.store(static_cast<int>(VK_IMAGE_LAYOUT_UNDEFINED), std::memory_order_release);
+            g_tracked_msaa_aspect.store(0, std::memory_order_release);
+        }
     }
     if (real_fn) real_fn(device, image, pAllocator);
 }
@@ -1633,6 +1803,74 @@ void VKAPI_CALL my_vkCmdResolveImage(VkCommandBuffer cmd, VkImage src, VkImageLa
     if (real_fn) real_fn(cmd, src, srcLayout, dst, dstLayout, regionCount, pRegions);
 }
 
+void VKAPI_CALL my_vkCmdPipelineBarrier(VkCommandBuffer cmd,
+                                        VkPipelineStageFlags srcStageMask,
+                                        VkPipelineStageFlags dstStageMask,
+                                        VkDependencyFlags dependencyFlags,
+                                        uint32_t memoryBarrierCount,
+                                        const VkMemoryBarrier* pMemoryBarriers,
+                                        uint32_t bufferMemoryBarrierCount,
+                                        const VkBufferMemoryBarrier* pBufferMemoryBarriers,
+                                        uint32_t imageMemoryBarrierCount,
+                                        const VkImageMemoryBarrier* pImageMemoryBarriers) {
+    if (imageMemoryBarrierCount > 0 && pImageMemoryBarriers) {
+        const uint64_t msaa_h = g_tracked_msaa_handle.load(std::memory_order_relaxed);
+        const uint64_t s1x_h = g_tracked_1x_handle.load(std::memory_order_relaxed);
+        if (msaa_h != 0 || s1x_h != 0) {
+            for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
+                if ((pImageMemoryBarriers[i].subresourceRange.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0) continue;
+                const uint64_t h = reinterpret_cast<uint64_t>(pImageMemoryBarriers[i].image);
+                const VkImageLayout nl = pImageMemoryBarriers[i].newLayout;
+                if (nl == VK_IMAGE_LAYOUT_UNDEFINED) continue;
+                const uint32_t asp = static_cast<uint32_t>(
+                    pImageMemoryBarriers[i].subresourceRange.aspectMask &
+                    (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+                if (h == msaa_h) {
+                    g_tracked_msaa_layout.store(static_cast<int>(nl), std::memory_order_release);
+                    g_tracked_msaa_aspect.store(asp, std::memory_order_release);
+                } else if (h == s1x_h) {
+                    g_tracked_1x_layout.store(static_cast<int>(nl), std::memory_order_release);
+                    g_tracked_1x_aspect.store(asp, std::memory_order_release);
+                }
+            }
+        }
+    }
+    auto real_fn = g_pfn_cmd_pipeline_barrier.load(std::memory_order_acquire);
+    if (real_fn) {
+        real_fn(cmd, srcStageMask, dstStageMask, dependencyFlags,
+                memoryBarrierCount, pMemoryBarriers,
+                bufferMemoryBarrierCount, pBufferMemoryBarriers,
+                imageMemoryBarrierCount, pImageMemoryBarriers);
+    }
+}
+
+void VKAPI_CALL my_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo* pDependencyInfo) {
+    if (pDependencyInfo && pDependencyInfo->imageMemoryBarrierCount > 0 && pDependencyInfo->pImageMemoryBarriers) {
+        const uint64_t msaa_h = g_tracked_msaa_handle.load(std::memory_order_relaxed);
+        const uint64_t s1x_h = g_tracked_1x_handle.load(std::memory_order_relaxed);
+        if (msaa_h != 0 || s1x_h != 0) {
+            for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
+                if ((pDependencyInfo->pImageMemoryBarriers[i].subresourceRange.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0) continue;
+                const uint64_t h = reinterpret_cast<uint64_t>(pDependencyInfo->pImageMemoryBarriers[i].image);
+                const VkImageLayout nl = pDependencyInfo->pImageMemoryBarriers[i].newLayout;
+                if (nl == VK_IMAGE_LAYOUT_UNDEFINED) continue;
+                const uint32_t asp = static_cast<uint32_t>(
+                    pDependencyInfo->pImageMemoryBarriers[i].subresourceRange.aspectMask &
+                    (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+                if (h == msaa_h) {
+                    g_tracked_msaa_layout.store(static_cast<int>(nl), std::memory_order_release);
+                    g_tracked_msaa_aspect.store(asp, std::memory_order_release);
+                } else if (h == s1x_h) {
+                    g_tracked_1x_layout.store(static_cast<int>(nl), std::memory_order_release);
+                    g_tracked_1x_aspect.store(asp, std::memory_order_release);
+                }
+            }
+        }
+    }
+    auto real_fn = g_pfn_cmd_pipeline_barrier2.load(std::memory_order_acquire);
+    if (real_fn) real_fn(cmd, pDependencyInfo);
+}
+
 void VKAPI_CALL my_vkCmdBeginRenderPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* pBegin, VkSubpassContents contents) {
     debug_log_render_pass("BeginRenderPass", pBegin);
     auto real_fn = g_pfn_cmd_begin_render_pass.load(std::memory_order_acquire);
@@ -1739,12 +1977,14 @@ void emit_depth_snapshot(VkCommandBuffer cmd,
                          PFN_vkCmdPipelineBarrier barrier_fn,
                          PFN_vkCmdCopyImage copy_fn,
                          VkImage src_img, VkFormat fmt, VkImageLayout src_layout,
+                         VkImageAspectFlags src_tracked_aspect,
                          VkImage dst_img, uint32_t w, uint32_t h) {
     if (!barrier_fn || !copy_fn || src_img == VK_NULL_HANDLE || dst_img == VK_NULL_HANDLE || w == 0 || h == 0) return;
 
-    const VkImageAspectFlags aspect = is_depth_stencil_format(fmt)
-                                          ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
-                                          : VK_IMAGE_ASPECT_DEPTH_BIT;
+    const VkImageAspectFlags src_aspect = depth_barrier_aspect(fmt, src_layout, src_tracked_aspect);
+    const VkImageAspectFlags dst_aspect = is_depth_stencil_format(fmt)
+                                              ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                                              : VK_IMAGE_ASPECT_DEPTH_BIT;
     VkImageMemoryBarrier barriers[2]{};
     barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     barriers[0].oldLayout = src_layout;
@@ -1752,8 +1992,8 @@ void emit_depth_snapshot(VkCommandBuffer cmd,
     barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barriers[0].image = src_img;
-    barriers[0].subresourceRange = {aspect, 0, 1, 0, 1};
-    barriers[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    barriers[0].subresourceRange = {src_aspect, 0, 1, 0, 1};
+    barriers[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 
     barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1762,18 +2002,18 @@ void emit_depth_snapshot(VkCommandBuffer cmd,
     barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barriers[1].image = dst_img;
-    barriers[1].subresourceRange = {aspect, 0, 1, 0, 1};
+    barriers[1].subresourceRange = {dst_aspect, 0, 1, 0, 1};
     barriers[1].srcAccessMask = 0;
     barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 
     barrier_fn(cmd,
-               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                VK_PIPELINE_STAGE_TRANSFER_BIT,
                0, 0, nullptr, 0, nullptr, 2, barriers);
 
     VkImageCopy reg{};
-    reg.srcSubresource = {aspect, 0, 0, 1};
-    reg.dstSubresource = {aspect, 0, 0, 1};
+    reg.srcSubresource = {src_aspect, 0, 0, 1};
+    reg.dstSubresource = {src_aspect, 0, 0, 1};
     reg.extent = {w, h, 1};
     copy_fn(cmd, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
@@ -1789,10 +2029,7 @@ void emit_depth_snapshot(VkCommandBuffer cmd,
     barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 
     barrier_fn(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                   VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                0, 0, nullptr, 0, nullptr, 2, barriers);
 }
 
@@ -1817,6 +2054,11 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
     VkImageLayout d_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage snap_before_ui_dst = VK_NULL_HANDLE;
     VkImage snap_depth_dst = VK_NULL_HANDLE;
+    VkImage snap_depth_src = VK_NULL_HANDLE;
+    VkFormat snap_depth_fmt = VK_FORMAT_UNDEFINED;
+    VkImageLayout snap_depth_lay = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageAspectFlags snap_depth_asp = 0;
+    uint32_t snap_depth_w = 0, snap_depth_h = 0;
     bool has_pass_cfg = false;
     RenderPassSettings pass_cfg{};
     bool trigger_clear_before_ui = false;
@@ -1931,12 +2173,34 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
                                               c0_samples, c0_layout, snap.after_ui.image, false};
                     }
 
+                    // Multi-pass depth fallback snapshot: if this pass needs depth and no read-only HDR
+                    // pass captured it yet (e.g. depthWorld with particles/smoke disabled), freeze active
+                    // depth right before post_process!
+                    if (g_pass_configs.size() > 1 && cfg.need_depth && !snap.captured_depth) {
+                        VkImageUsageFlags act_usage = 0;
+                        TrackedDepth act_d = select_active_depth_locked(&act_usage);
+                        if (act_d.image != VK_NULL_HANDLE &&
+                            (act_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 &&
+                            ensure_snapshot_image_locked(*ds, snap.depth, act_d.format, act_d.width, act_d.height,
+                                                         VK_IMAGE_USAGE_SAMPLED_BIT, act_d.samples)) {
+                            snap.captured_depth = true;
+                            snap.depth_ready = true;
+                            snap_depth_dst = snap.depth.image;
+                            snap_depth_src = act_d.image;
+                            snap_depth_fmt = act_d.format;
+                            snap_depth_lay = act_d.layout;
+                            snap_depth_asp = act_d.aspect;
+                            snap_depth_w = act_d.width;
+                            snap_depth_h = act_d.height;
+                        }
+                    }
+
                     // Zero-latency GPU depth preview: render linearized depth directly into the SDR
                     // target immediately after post_process finishes and BEFORE Panorama UI / console draw!
-                    if (cfg.preview_depth_gpu && !snap.gpu_depth_preview_done &&
-                        g_tracked_depth.image != VK_NULL_HANDLE) {
-                        auto dit = g_images.find(g_tracked_depth.image);
-                        if (dit != g_images.end() && (dit->second.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
+                    if (cfg.preview_depth_gpu && !snap.gpu_depth_preview_done) {
+                        VkImageUsageFlags prev_d_usage = 0;
+                        TrackedDepth prev_d = select_active_depth_locked(&prev_d_usage);
+                        if (prev_d.image != VK_NULL_HANDLE && (prev_d_usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
                             VkImageView target_view = pInfo->pColorAttachments[0].imageView;
                             VkImage target_img = c0_img;
                             VkFormat target_fmt = c0_fmt;
@@ -1952,9 +2216,12 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
                                     target_samples = VK_SAMPLE_COUNT_1_BIT;
                                 }
                             }
-                            VkPipeline pipe = get_or_create_depth_pipeline_locked(*ds, target_fmt, target_samples);
+                            const DepthShaderKind dkind = (prev_d.samples != VK_SAMPLE_COUNT_1_BIT)
+                                                              ? DepthShaderKind::SampleMs
+                                                              : DepthShaderKind::Sample1x;
+                            VkPipeline pipe = get_or_create_depth_pipeline_locked(*ds, target_fmt, target_samples, dkind);
                             VkDescriptorSet dset = get_or_create_depth_binding_locked(
-                                *ds, g_tracked_depth.image, g_tracked_depth.format);
+                                *ds, prev_d.image, prev_d.format);
                             if (pipe != VK_NULL_HANDLE && dset != VK_NULL_HANDLE && target_view != VK_NULL_HANDLE) {
                                 EndDepthPreviewJob dj{};
                                 dj.valid = true;
@@ -1964,11 +2231,11 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
                                 dj.target_layout = target_layout;
                                 dj.target_w = ext_w;
                                 dj.target_h = ext_h;
-                                dj.depth_img = g_tracked_depth.image;
-                                dj.depth_fmt = g_tracked_depth.format;
-                                dj.depth_layout = (g_tracked_depth.layout == VK_IMAGE_LAYOUT_UNDEFINED)
-                                                      ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                                                      : g_tracked_depth.layout;
+                                dj.depth_img = prev_d.image;
+                                dj.depth_fmt = prev_d.format;
+                                dj.depth_layout = prev_d.layout;
+                                dj.depth_aspect = prev_d.aspect;
+                                dj.depth_samples = prev_d.samples;
                                 dj.pipeline = pipe;
                                 dj.pipe_layout = ds->depth_gpu.pipe_layout;
                                 dj.desc_set = dset;
@@ -2015,6 +2282,7 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
                                 dj.pc.depth_mode = static_cast<int32_t>(cfg.preview_depth_mode);
                                 dj.pc.depth_channels = static_cast<int32_t>(cfg.preview_depth_channels);
                                 dj.pc.is_srgb = is_srgb_format(target_fmt) ? 1 : 0;
+                                dj.pc.sample_count = static_cast<int32_t>(prev_d.samples);
 
                                 g_cmd_end_depth_preview[cmd] = dj;
                                 snap.gpu_depth_preview_done = true;
@@ -2106,51 +2374,100 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
             g_cmd_in_main_hdr.erase(cmd);
         }
 
-        // Track the true resolved 1x 3D scene depth buffer (works with MSAA ON and MSAA OFF!)
+        // Track both the unresolved MSAA 3D scene depth buffer (preferred when MSAA is active —
+        // min-resolved across samples to match HLAE Texture2DMS parity) and the 1x depth buffer.
         if (pInfo && pInfo->pDepthAttachment && d_img != VK_NULL_HANDLE &&
-            d_samples == VK_SAMPLE_COUNT_1_BIT && d_w >= 320 && d_h >= 240 &&
-            is_depth_format(d_fmt) && matches_3d_res) {
+            d_w >= 320 && d_h >= 240 && is_depth_format(d_fmt) && matches_3d_res) {
             const auto& d = *pInfo->pDepthAttachment;
             const bool is_read_only_lay =
                 (d.imageLayout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
                  d.imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+                 d.imageLayout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
                  d.imageLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-            int prio = 0;
-            if (pInfo->colorAttachmentCount == 0 &&
-                d.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
-                d.imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-                prio = 4;
-            } else if (pInfo->colorAttachmentCount >= 1 && is_hdr_scene_format(c0_fmt) && is_read_only_lay) {
-                prio = 4;
-            } else if (pInfo->colorAttachmentCount == 1 && is_hdr_scene_format(c0_fmt) &&
-                       c0_samples == VK_SAMPLE_COUNT_1_BIT) {
-                prio = 3;
-            } else if (pInfo->colorAttachmentCount >= 1 && c0_fmt == VK_FORMAT_R32_SFLOAT && is_read_only_lay) {
-                prio = 2;
+            if (d_samples != VK_SAMPLE_COUNT_1_BIT) {
+                int prio = 0;
+                if (pInfo->colorAttachmentCount >= 1 && is_hdr_scene_format(c0_fmt) && is_read_only_lay) {
+                    prio = 4;
+                } else if (pInfo->colorAttachmentCount >= 1 && is_hdr_scene_format(c0_fmt)) {
+                    prio = 3;
+                } else if (pInfo->colorAttachmentCount == 0 &&
+                           d.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                           d.imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+                    prio = 3;
+                } else if (pInfo->colorAttachmentCount == 0) {
+                    prio = 2;
+                }
+
+                if (prio > 0) {
+                    g_frame_used_msaa_depth = true;
+                }
+                if (prio > 0 && prio >= g_tracked_msaa_depth.priority) {
+                    const bool changed = (g_tracked_msaa_depth.image != d_img);
+                    g_tracked_msaa_depth = {d_img, d_img_fmt, d_w, d_h, d.imageLayout, prio, d_samples, 0};
+                    g_tracked_msaa_handle.store(reinterpret_cast<uint64_t>(d_img), std::memory_order_release);
+                    if (changed) g_tracked_msaa_aspect.store(0, std::memory_order_release);
+                    if (d.imageLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                        g_tracked_msaa_layout.store(static_cast<int>(d.imageLayout), std::memory_order_release);
+                    }
+                } else if (g_tracked_msaa_depth.image == d_img && d.imageLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                    g_tracked_msaa_depth.layout = d.imageLayout;
+                    g_tracked_msaa_layout.store(static_cast<int>(d.imageLayout), std::memory_order_release);
+                }
+            } else {
+                int prio = 0;
+                if (pInfo->colorAttachmentCount == 0 &&
+                    d.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                    d.imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+                    prio = 4;
+                } else if (pInfo->colorAttachmentCount >= 1 && is_hdr_scene_format(c0_fmt) && is_read_only_lay) {
+                    prio = 4;
+                } else if (pInfo->colorAttachmentCount == 1 && is_hdr_scene_format(c0_fmt) &&
+                           c0_samples == VK_SAMPLE_COUNT_1_BIT) {
+                    prio = 3;
+                } else if (pInfo->colorAttachmentCount >= 1 && c0_fmt == VK_FORMAT_R32_SFLOAT && is_read_only_lay) {
+                    prio = 2;
+                }
+
+                if (prio > 0 && prio >= g_tracked_depth.priority) {
+                    const bool changed = (g_tracked_depth.image != d_img);
+                    g_tracked_depth = {d_img, d_img_fmt, d_w, d_h, d.imageLayout, prio, VK_SAMPLE_COUNT_1_BIT, 0};
+                    g_last_main_depth = d_img;
+                    g_last_main_depth_format = d_img_fmt;
+                    g_tracked_1x_handle.store(reinterpret_cast<uint64_t>(d_img), std::memory_order_release);
+                    if (changed) g_tracked_1x_aspect.store(0, std::memory_order_release);
+                    if (d.imageLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                        g_tracked_1x_layout.store(static_cast<int>(d.imageLayout), std::memory_order_release);
+                    }
+                } else if (g_tracked_depth.image == d_img && d.imageLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                    g_tracked_depth.layout = d.imageLayout;
+                    g_tracked_1x_layout.store(static_cast<int>(d.imageLayout), std::memory_order_release);
+                }
             }
 
-            if (prio > 0 && prio >= g_tracked_depth.priority) {
-                g_tracked_depth = {d_img, d_img_fmt, d_w, d_h, d.imageLayout, prio};
-                g_last_main_depth = d_img;
-                g_last_main_depth_format = d_img_fmt;
-            } else if (g_tracked_depth.image == d_img && d.imageLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
-                g_tracked_depth.layout = d.imageLayout;
-            }
-
-            // Multi-pass per-pass depth snapshot: freeze this pass's resolved 1x scene depth
-            // (ONLY from an HDR scene pass — never an R32_SFLOAT [0, 0.1] auxiliary depth pass!).
+            // Multi-pass per-pass depth snapshot: freeze this pass's 3D scene depth (preferring MSAA
+            // when MSAA is active, otherwise 1x; ONLY from an HDR scene pass — never R32_SFLOAT aux).
+            const bool match_msaa_mode = (d_samples != VK_SAMPLE_COUNT_1_BIT) ||
+                                         (!g_frame_used_msaa_depth && !g_last_frame_used_msaa_depth);
             if (resolved_pass_idx >= 0 && g_pass_configs.size() > 1 && is_read_only_lay &&
-                is_hdr_scene_format(c0_fmt) &&
+                is_hdr_scene_format(c0_fmt) && match_msaa_mode &&
                 (d_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 && ds) {
                 const auto& cfg = g_pass_configs[static_cast<size_t>(resolved_pass_idx)];
                 auto& snap = g_pass_snaps[static_cast<size_t>(resolved_pass_idx)];
                 if (cfg.need_depth && !snap.captured_depth &&
                     ensure_snapshot_image_locked(*ds, snap.depth, d_img_fmt, d_w, d_h,
-                                                 VK_IMAGE_USAGE_SAMPLED_BIT)) {
+                                                 VK_IMAGE_USAGE_SAMPLED_BIT, d_samples)) {
                     snap.captured_depth = true;
                     snap.depth_ready = true;
                     snap_depth_dst = snap.depth.image;
+                    snap_depth_src = d_img;
+                    snap_depth_fmt = d_img_fmt;
+                    snap_depth_lay = d_layout;
+                    snap_depth_asp = (d_samples != VK_SAMPLE_COUNT_1_BIT)
+                                         ? static_cast<VkImageAspectFlags>(g_tracked_msaa_aspect.load(std::memory_order_acquire))
+                                         : static_cast<VkImageAspectFlags>(g_tracked_1x_aspect.load(std::memory_order_acquire));
+                    snap_depth_w = d_w;
+                    snap_depth_h = d_h;
                 }
             }
         }
@@ -2179,10 +2496,11 @@ void VKAPI_CALL my_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInf
                             c0_img, c0_layout, c0_samples, snap_before_ui_dst, c0_w, c0_h);
     }
 
-    // 2. Freeze this pass's resolved 1x depth buffer before subsequent passes overwrite it!
-    if (snap_depth_dst != VK_NULL_HANDLE) {
+    // 2. Freeze this pass's 3D depth buffer before subsequent passes overwrite it!
+    if (snap_depth_dst != VK_NULL_HANDLE && snap_depth_src != VK_NULL_HANDLE) {
         emit_depth_snapshot(cmd, barrier_fn, copy_fn,
-                            d_img, d_img_fmt, d_layout, snap_depth_dst, d_w, d_h);
+                            snap_depth_src, snap_depth_fmt, snap_depth_lay, snap_depth_asp,
+                            snap_depth_dst, snap_depth_w, snap_depth_h);
     }
 
     if (pInfo && pInfo->colorAttachmentCount > 0 && pInfo->pColorAttachments && has_pass_cfg) {
@@ -2292,15 +2610,14 @@ void VKAPI_CALL my_vkCmdEndRendering(VkCommandBuffer cmd) {
 
     if (depth_job.valid && begin_fn && real_fn && barrier_fn && bind_pipe_fn &&
         bind_ds_fn && push_fn && vp_fn && sc_fn && draw_fn) {
-        const VkImageAspectFlags d_aspect = is_depth_stencil_format(depth_job.depth_fmt)
-                                                ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
-                                                : VK_IMAGE_ASPECT_DEPTH_BIT;
-        const bool need_d_transition = (depth_job.depth_layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        const VkImageAspectFlags d_aspect =
+            depth_barrier_aspect(depth_job.depth_fmt, depth_job.depth_layout, depth_job.depth_aspect);
+        const bool need_d_transition = (depth_job.depth_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
         VkImageMemoryBarrier pre[2]{};
         pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         pre[0].oldLayout = depth_job.depth_layout;
-        pre[0].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        pre[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         pre[0].image = depth_job.depth_img;
@@ -2372,7 +2689,7 @@ void VKAPI_CALL my_vkCmdEndRendering(VkCommandBuffer cmd) {
 
         if (need_d_transition) {
             post[post_cnt].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            post[post_cnt].oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            post[post_cnt].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             post[post_cnt].newLayout = depth_job.depth_layout;
             post[post_cnt].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             post[post_cnt].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -2391,10 +2708,11 @@ void VKAPI_CALL my_vkCmdEndRendering(VkCommandBuffer cmd) {
                    0, 0, nullptr, 0, nullptr, post_cnt, post);
 
         if (log_gpu_preview) {
-            console::log_info("GPU depth preview active (before Panorama UI): %ux%u d_img=%p fmt=%d srgb=%d vpD=[%.4f,%.4f]\n",
+            console::log_info("GPU depth preview active (before Panorama UI): %ux%u d_img=%p fmt=%d samples=%d srgb=%d vpD=[%.4f,%.4f]\n",
                               depth_job.target_w, depth_job.target_h,
                               reinterpret_cast<void*>(depth_job.depth_img),
                               static_cast<int>(depth_job.depth_fmt),
+                              static_cast<int>(depth_job.depth_samples),
                               depth_job.pc.is_srgb,
                               depth_job.pc.normal_near, depth_job.pc.normal_far);
         }
@@ -2573,21 +2891,8 @@ VkResult VKAPI_CALL my_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* 
             }
         }
 
-        // Use the tracked 1x resolved 3D scene depth image (fallback to matching 1x depth only if untracked)
-        td = g_tracked_depth;
-        if (td.image == VK_NULL_HANDLE) {
-            for (const auto& kv : g_depth_images) {
-                if (kv.second.samples == VK_SAMPLE_COUNT_1_BIT &&
-                    kv.second.width == w && kv.second.height == h) {
-                    td = {kv.second.image, kv.second.format, kv.second.width, kv.second.height,
-                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, 1};
-                    break;
-                }
-            }
-        }
-        if (td.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            td.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-        }
+        // Use the active 3D scene depth image (MSAA preferred when active, 1x fallback otherwise)
+        td = select_active_depth_locked();
         vp_min_d = g_main_viewport_min_depth;
         vp_max_d = g_main_viewport_max_depth;
     }
@@ -2604,6 +2909,12 @@ VkResult VKAPI_CALL my_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* 
         should_present = StreamsManager::instance().on_vulkan_present(
             dev, phys, queue, family, sc_img, sc_fmt, w, h,
             td.image, td.format, td.width, td.height, td.layout, vp_min_d, vp_max_d);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_vk_mutex);
+        g_last_frame_used_msaa_depth = g_frame_used_msaa_depth;
+        g_frame_used_msaa_depth = false;
     }
 
     if (!should_present) return VK_SUCCESS;
@@ -2669,6 +2980,11 @@ PFN_vkVoidFunction hook_vkGetInstanceProcAddr(VkInstance instance, const char* n
         if (std::strcmp(name, "vkCmdSetViewportWithCount") == 0 ||
             std::strcmp(name, "vkCmdSetViewportWithCountEXT") == 0)
             return reinterpret_cast<PFN_vkVoidFunction>(&vk_hook::my_vkCmdSetViewportWithCount);
+        if (std::strcmp(name, "vkCmdPipelineBarrier") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&vk_hook::my_vkCmdPipelineBarrier);
+        if (std::strcmp(name, "vkCmdPipelineBarrier2") == 0 ||
+            std::strcmp(name, "vkCmdPipelineBarrier2KHR") == 0)
+            return reinterpret_cast<PFN_vkVoidFunction>(&vk_hook::my_vkCmdPipelineBarrier2);
         if (std::strcmp(name, "vkCmdDraw") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&vk_hook::my_vkCmdDraw);
         if (std::strcmp(name, "vkCmdDrawIndexed") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&vk_hook::my_vkCmdDrawIndexed);
     }
@@ -2711,6 +3027,11 @@ PFN_vkVoidFunction hook_vkGetDeviceProcAddr(VkDevice device, const char* name,
     if (std::strcmp(name, "vkCmdSetViewportWithCount") == 0 ||
         std::strcmp(name, "vkCmdSetViewportWithCountEXT") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(&vk_hook::my_vkCmdSetViewportWithCount);
+    if (std::strcmp(name, "vkCmdPipelineBarrier") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&vk_hook::my_vkCmdPipelineBarrier);
+    if (std::strcmp(name, "vkCmdPipelineBarrier2") == 0 ||
+        std::strcmp(name, "vkCmdPipelineBarrier2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(&vk_hook::my_vkCmdPipelineBarrier2);
     if (std::strcmp(name, "vkCmdDraw") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&vk_hook::my_vkCmdDraw);
     if (std::strcmp(name, "vkCmdDrawIndexed") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&vk_hook::my_vkCmdDrawIndexed);
     return real;
@@ -2725,7 +3046,8 @@ VulkanHookStatus vulkan_streams_get_status() {
         st.swapchain_width = vk_hook::g_swapchains.begin()->second.width;
         st.swapchain_height = vk_hook::g_swapchains.begin()->second.height;
     }
-    st.depth_tracked = (vk_hook::g_tracked_depth.image != VK_NULL_HANDLE ||
+    st.depth_tracked = (vk_hook::g_tracked_msaa_depth.image != VK_NULL_HANDLE ||
+                        vk_hook::g_tracked_depth.image != VK_NULL_HANDLE ||
                         vk_hook::g_last_main_depth != VK_NULL_HANDLE);
     return st;
 }
@@ -2734,6 +3056,15 @@ void vulkan_streams_on_level_init() {
     vk_hook::g_level_init_gen.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(vk_hook::g_vk_mutex);
     vk_hook::g_tracked_depth = vk_hook::TrackedDepth{};
+    vk_hook::g_tracked_msaa_depth = vk_hook::TrackedDepth{};
+    vk_hook::g_tracked_msaa_handle.store(0, std::memory_order_release);
+    vk_hook::g_tracked_msaa_layout.store(static_cast<int>(VK_IMAGE_LAYOUT_UNDEFINED), std::memory_order_release);
+    vk_hook::g_tracked_msaa_aspect.store(0, std::memory_order_release);
+    vk_hook::g_tracked_1x_handle.store(0, std::memory_order_release);
+    vk_hook::g_tracked_1x_layout.store(static_cast<int>(VK_IMAGE_LAYOUT_UNDEFINED), std::memory_order_release);
+    vk_hook::g_tracked_1x_aspect.store(0, std::memory_order_release);
+    vk_hook::g_frame_used_msaa_depth = false;
+    vk_hook::g_last_frame_used_msaa_depth = false;
     vk_hook::g_has_split_viewport = false;
     vk_hook::g_main_viewport_min_depth = 0.0f;
     vk_hook::g_main_viewport_max_depth = 1.0f;
@@ -3004,6 +3335,9 @@ void StreamsManager::release_vk_helpers() {
         if (vk_depth_out_view_ && ds->destroy_image_view) ds->destroy_image_view(vk_device_, vk_depth_out_view_, nullptr);
         if (vk_depth_out_img_ && ds->destroy_image) ds->destroy_image(vk_device_, vk_depth_out_img_, nullptr);
         if (vk_depth_out_mem_ && ds->free_memory) ds->free_memory(vk_device_, vk_depth_out_mem_, nullptr);
+        if (vk_depth_resolve_view_ && ds->destroy_image_view) ds->destroy_image_view(vk_device_, vk_depth_resolve_view_, nullptr);
+        if (vk_depth_resolve_img_ && ds->destroy_image) ds->destroy_image(vk_device_, vk_depth_resolve_img_, nullptr);
+        if (vk_depth_resolve_mem_ && ds->free_memory) ds->free_memory(vk_device_, vk_depth_resolve_mem_, nullptr);
         if (vk_staging_mapped_) ds->unmap_memory(vk_device_, vk_staging_mem_);
         if (vk_staging_buf_) ds->destroy_buffer(vk_device_, vk_staging_buf_, nullptr);
         if (vk_staging_mem_) ds->free_memory(vk_device_, vk_staging_mem_, nullptr);
@@ -3017,6 +3351,11 @@ void StreamsManager::release_vk_helpers() {
     vk_depth_out_view_ = VK_NULL_HANDLE;
     vk_depth_out_w_ = 0;
     vk_depth_out_h_ = 0;
+    vk_depth_resolve_img_ = VK_NULL_HANDLE;
+    vk_depth_resolve_mem_ = VK_NULL_HANDLE;
+    vk_depth_resolve_view_ = VK_NULL_HANDLE;
+    vk_depth_resolve_w_ = 0;
+    vk_depth_resolve_h_ = 0;
     ring_cursor_ = 0;
     vk_device_ = VK_NULL_HANDLE;
     vk_cmd_pool_ = VK_NULL_HANDLE;
@@ -3177,6 +3516,82 @@ bool StreamsManager::ensure_depth_out_target(VkDevice device, VkPhysicalDevice p
 
     vk_depth_out_w_ = width;
     vk_depth_out_h_ = height;
+    return true;
+}
+
+bool StreamsManager::ensure_depth_resolve_target(VkDevice device, VkPhysicalDevice phys_dev,
+                                                 uint32_t width, uint32_t height) {
+    if (width == 0 || height == 0) return false;
+    if (vk_depth_resolve_img_ != VK_NULL_HANDLE && vk_depth_resolve_view_ != VK_NULL_HANDLE &&
+        vk_depth_resolve_w_ == width && vk_depth_resolve_h_ == height) {
+        return true;
+    }
+    auto* ds = vk_hook::find_device(device);
+    if (!ds || !ds->create_image || !ds->create_image_view || !ds->get_image_mem_req ||
+        !ds->alloc_memory || !ds->bind_image_mem) {
+        return false;
+    }
+    flush_pending_readbacks_locked();
+    if (vk_depth_resolve_view_ && ds->destroy_image_view) ds->destroy_image_view(device, vk_depth_resolve_view_, nullptr);
+    if (vk_depth_resolve_img_ && ds->destroy_image) ds->destroy_image(device, vk_depth_resolve_img_, nullptr);
+    if (vk_depth_resolve_mem_ && ds->free_memory) ds->free_memory(device, vk_depth_resolve_mem_, nullptr);
+    vk_depth_resolve_view_ = VK_NULL_HANDLE;
+    vk_depth_resolve_img_ = VK_NULL_HANDLE;
+    vk_depth_resolve_mem_ = VK_NULL_HANDLE;
+    vk_depth_resolve_w_ = 0;
+    vk_depth_resolve_h_ = 0;
+
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R32_SFLOAT;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (ds->create_image(device, &ici, nullptr, &vk_depth_resolve_img_) != VK_SUCCESS) return false;
+
+    VkMemoryRequirements mr{};
+    ds->get_image_mem_req(device, vk_depth_resolve_img_, &mr);
+    uint32_t mem_idx = vk_hook::find_memory_type(phys_dev, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mem_idx == UINT32_MAX) mem_idx = vk_hook::find_memory_type(phys_dev, mr.memoryTypeBits, 0);
+    if (mem_idx == UINT32_MAX) {
+        ds->destroy_image(device, vk_depth_resolve_img_, nullptr);
+        vk_depth_resolve_img_ = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = mem_idx;
+    if (ds->alloc_memory(device, &mai, nullptr, &vk_depth_resolve_mem_) != VK_SUCCESS ||
+        ds->bind_image_mem(device, vk_depth_resolve_img_, vk_depth_resolve_mem_, 0) != VK_SUCCESS) {
+        if (vk_depth_resolve_mem_) ds->free_memory(device, vk_depth_resolve_mem_, nullptr);
+        ds->destroy_image(device, vk_depth_resolve_img_, nullptr);
+        vk_depth_resolve_mem_ = VK_NULL_HANDLE;
+        vk_depth_resolve_img_ = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    ivci.image = vk_depth_resolve_img_;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = VK_FORMAT_R32_SFLOAT;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (ds->create_image_view(device, &ivci, nullptr, &vk_depth_resolve_view_) != VK_SUCCESS) {
+        ds->free_memory(device, vk_depth_resolve_mem_, nullptr);
+        ds->destroy_image(device, vk_depth_resolve_img_, nullptr);
+        vk_depth_resolve_mem_ = VK_NULL_HANDLE;
+        vk_depth_resolve_img_ = VK_NULL_HANDLE;
+        vk_depth_resolve_view_ = VK_NULL_HANDLE;
+        return false;
+    }
+
+    vk_depth_resolve_w_ = width;
+    vk_depth_resolve_h_ = height;
     return true;
 }
 
@@ -3355,11 +3770,11 @@ bool StreamsManager::readback_vk_image(VkDevice device, VkPhysicalDevice phys_de
 
     if (ds->queue_wait_idle) ds->queue_wait_idle(queue);
 
-    // Combined depth+stencil formats require both DEPTH|STENCIL in image barriers
+    // Combined depth+stencil formats require matching barrier aspects (respecting separateDepthStencilLayouts)
     // while VkBufferImageCopy uses only the requested single aspect (DEPTH).
     VkImageAspectFlags barrier_aspect = aspect;
-    if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT && vk_hook::is_depth_stencil_format(image_format)) {
-        barrier_aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+        barrier_aspect = vk_hook::depth_barrier_aspect(image_format, initial_layout);
     }
 
     ds->reset_cmd_buf(vk_cmd_buf_, 0);
@@ -3575,20 +3990,7 @@ void StreamsManager::capture_pass_locked(size_t pass_index,
             depth_snap_ready = ps.depth_ready;
             gpu_depth_preview_done = ps.gpu_depth_preview_done;
         }
-        td = vk_hook::g_tracked_depth;
-        if (td.image == VK_NULL_HANDLE) {
-            for (const auto& kv : vk_hook::g_depth_images) {
-                if (kv.second.samples == VK_SAMPLE_COUNT_1_BIT &&
-                    kv.second.width >= 320 && kv.second.height >= 240) {
-                    td = {kv.second.image, kv.second.format, kv.second.width, kv.second.height,
-                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, 1};
-                    break;
-                }
-            }
-        }
-        if (td.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            td.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-        }
+        td = vk_hook::select_1x_depth_locked();
         vp_min_d = vk_hook::g_main_viewport_min_depth;
         vp_max_d = vk_hook::g_main_viewport_max_depth;
     }
@@ -3704,13 +4106,15 @@ void StreamsManager::capture_pass_locked(size_t pass_index,
         }
     }
 
-    // 3. Capture resolved 1x 3D depth buffer if any stream in this pass needs depth
+    // 3. Capture resolved 1x 3D depth buffer if any stream in this pass needs depth (CPU preview fallback).
+    //    Never issue vkCmdCopyImageToBuffer on a multisampled snapshot; fall back to 1x tracked depth.
     std::vector<float> raw_depth;
-    VkImage depth_src_img = depth_snap_ready ? depth_snap.image : td.image;
-    VkFormat depth_src_fmt = depth_snap_ready ? depth_snap.format : td.format;
-    uint32_t depth_src_w = depth_snap_ready ? depth_snap.width : td.width;
-    uint32_t depth_src_h = depth_snap_ready ? depth_snap.height : td.height;
-    VkImageLayout depth_src_lay = depth_snap_ready ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : td.layout;
+    const bool snap_is_1x = depth_snap_ready && (depth_snap.samples == VK_SAMPLE_COUNT_1_BIT);
+    VkImage depth_src_img = snap_is_1x ? depth_snap.image : td.image;
+    VkFormat depth_src_fmt = snap_is_1x ? depth_snap.format : td.format;
+    uint32_t depth_src_w = snap_is_1x ? depth_snap.width : td.width;
+    uint32_t depth_src_h = snap_is_1x ? depth_snap.height : td.height;
+    VkImageLayout depth_src_lay = snap_is_1x ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : td.layout;
 
     if (need_depth && depth_src_img != VK_NULL_HANDLE && depth_src_w > 0 && depth_src_h > 0) {
         std::vector<uint8_t> dbytes;
@@ -3854,6 +4258,8 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
         VkImage src_img = VK_NULL_HANDLE;
         VkImageLayout src_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        VkImageAspectFlags barrier_aspect = 0;
+        bool is_gpu_depth_resolve = false;
         VkPipeline depth_pipe = VK_NULL_HANDLE;
         VkPipelineLayout depth_pipe_layout = VK_NULL_HANDLE;
         VkDescriptorSet depth_desc_set = VK_NULL_HANDLE;
@@ -3868,6 +4274,9 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
     std::vector<PlannedCopy> plan;
     size_t total_bytes = 0;
     bool need_depth_out = false;
+    bool need_depth_resolve = false;
+    uint32_t resolve_w = 0;
+    uint32_t resolve_h = 0;
     uint64_t frame_gpu_depth = 0;
     uint64_t frame_cpu_depth = 0;
 
@@ -3879,7 +4288,9 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
     std::vector<uint8_t> after_ready(frame_passes_.size(), 0);
     std::vector<uint8_t> depth_ready(frame_passes_.size(), 0);
     vk_hook::TrackedDepth td{};
+    vk_hook::TrackedDepth td_1x{};
     VkImageUsageFlags td_usage = 0;
+    VkImageUsageFlags td_1x_usage = 0;
     float vp_min_d = 0.0f;
     float vp_max_d = 1.0f;
     {
@@ -3895,23 +4306,8 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
                 depth_ready[p] = ps.depth_ready ? 1 : 0;
             }
         }
-        td = vk_hook::g_tracked_depth;
-        if (td.image == VK_NULL_HANDLE) {
-            for (const auto& kv : vk_hook::g_depth_images) {
-                if (kv.second.samples == VK_SAMPLE_COUNT_1_BIT &&
-                    kv.second.width >= 320 && kv.second.height >= 240) {
-                    td = {kv.second.image, kv.second.format, kv.second.width, kv.second.height,
-                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, 1};
-                    td_usage = kv.second.usage;
-                    break;
-                }
-            }
-        } else if (auto it = vk_hook::g_images.find(td.image); it != vk_hook::g_images.end()) {
-            td_usage = it->second.usage;
-        }
-        if (td.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            td.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-        }
+        td = vk_hook::select_active_depth_locked(&td_usage);
+        td_1x = vk_hook::select_1x_depth_locked(&td_1x_usage);
         vp_min_d = vk_hook::g_main_viewport_min_depth;
         vp_max_d = vk_hook::g_main_viewport_max_depth;
     }
@@ -3939,14 +4335,16 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
             pass.logged_first_frame = true;
             console::log_info(
                 "Pass %zu first capture (async, present=%d): out=%ux%u normal=%d beforeUi=%d depth=%d | "
-                "beforeSnap=%d(%ux%u) afterSnap=%d(%ux%u) depthSnap=%d(%ux%u) trackedDepth=%p(%ux%u fmt=%d) vpD=[%.4f,%.4f]\n",
+                "beforeSnap=%d(%ux%u) afterSnap=%d(%ux%u) depthSnap=%d(%ux%u s=%d) trackedDepth=%p(%ux%u fmt=%d s=%d lay=%d) vpD=[%.4f,%.4f]\n",
                 p, is_present ? 1 : 0, out_width, out_height,
                 need_normal_color ? 1 : 0, need_before_ui_color ? 1 : 0, need_depth ? 1 : 0,
                 before_ready[p] ? 1 : 0, before_snaps[p].width, before_snaps[p].height,
                 after_ready[p] ? 1 : 0, after_snaps[p].width, after_snaps[p].height,
                 depth_ready[p] ? 1 : 0, depth_snaps[p].width, depth_snaps[p].height,
+                static_cast<int>(depth_snaps[p].samples),
                 reinterpret_cast<void*>(td.image), td.width, td.height,
-                static_cast<int>(td.format), vp_min_d, vp_max_d);
+                static_cast<int>(td.format), static_cast<int>(td.samples), static_cast<int>(td.layout),
+                vp_min_d, vp_max_d);
         }
 
         // Resolve source images for BeforeUi and Normal color
@@ -4003,7 +4401,9 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
         uint32_t depth_src_w = depth_ready[p] ? depth_snaps[p].width : td.width;
         uint32_t depth_src_h = depth_ready[p] ? depth_snaps[p].height : td.height;
         VkImageLayout depth_src_lay = depth_ready[p] ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : td.layout;
+        VkImageAspectFlags depth_src_asp = depth_ready[p] ? static_cast<VkImageAspectFlags>(0) : td.aspect;
         VkImageUsageFlags depth_src_usage = depth_ready[p] ? depth_snaps[p].usage : td_usage;
+        VkSampleCountFlagBits depth_src_samples = depth_ready[p] ? depth_snaps[p].samples : td.samples;
 
         for (size_t i = 0; i < pass.streams.size(); ++i) {
             const auto& st = pass.streams[i];
@@ -4012,17 +4412,21 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
             if (st.is_depth()) {
                 if (depth_src_img == VK_NULL_HANDLE || depth_src_w == 0 || depth_src_h == 0) continue;
 
-                // Fast path: linearize 8-bit DepthRgb directly on the GPU via kDepthPreviewFrag (is_srgb=0).
+                // Fast path: linearize 8-bit DepthRgb directly on the GPU via kDepthPreviewFrag (1x)
+                // or kDepthPreviewMsFrag (MSAA min-sample resolve matching HLAE Texture2DMS).
                 bool scheduled_gpu = false;
                 if (!st.is_exr_depth() && can_gpu_depth_draw &&
                     (depth_src_usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
+                    const vk_hook::DepthShaderKind dkind = (depth_src_samples != VK_SAMPLE_COUNT_1_BIT)
+                                                               ? vk_hook::DepthShaderKind::SampleMs
+                                                               : vk_hook::DepthShaderKind::Sample1x;
                     VkPipeline pipe = VK_NULL_HANDLE;
                     VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
                     VkDescriptorSet dset = VK_NULL_HANDLE;
                     {
                         std::lock_guard<std::mutex> vlk(vk_hook::g_vk_mutex);
                         pipe = vk_hook::get_or_create_depth_pipeline_locked(
-                            *ds, VK_FORMAT_B8G8R8A8_UNORM, VK_SAMPLE_COUNT_1_BIT);
+                            *ds, VK_FORMAT_B8G8R8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, dkind);
                         pipe_layout = ds->depth_gpu.pipe_layout;
                         dset = vk_hook::get_or_create_depth_binding_locked(*ds, depth_src_img, depth_src_fmt);
                     }
@@ -4030,9 +4434,7 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
                         PlannedCopy pc{};
                         pc.src_img = depth_src_img;
                         pc.src_layout = depth_src_lay;
-                        pc.aspect = vk_hook::is_depth_stencil_format(depth_src_fmt)
-                                        ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
-                                        : VK_IMAGE_ASPECT_DEPTH_BIT;
+                        pc.aspect = vk_hook::depth_barrier_aspect(depth_src_fmt, depth_src_lay, depth_src_asp);
                         pc.depth_pipe = pipe;
                         pc.depth_pipe_layout = pipe_layout;
                         pc.depth_desc_set = dset;
@@ -4074,6 +4476,7 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
                         pc.depth_pc.depth_mode = static_cast<int32_t>(st.depth_mode);
                         pc.depth_pc.depth_channels = static_cast<int32_t>(st.depth_channels);
                         pc.depth_pc.is_srgb = 0;
+                        pc.depth_pc.sample_count = static_cast<int32_t>(depth_src_samples);
 
                         const size_t bytes = static_cast<size_t>(out_width) * static_cast<size_t>(out_height) * 4;
                         pc.job.output = pass.outputs[i];
@@ -4091,8 +4494,9 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
                         scheduled_gpu = true;
                         ++frame_gpu_depth;
                         if (log_this) {
-                            console::log_info("Pass %zu GPU depth linearization enabled (%ux%u fmt=%d mode=%d ch=%d)\n",
+                            console::log_info("Pass %zu GPU depth linearization enabled (%ux%u fmt=%d samples=%d mode=%d ch=%d)\n",
                                               p, depth_src_w, depth_src_h, static_cast<int>(depth_src_fmt),
+                                              static_cast<int>(depth_src_samples),
                                               static_cast<int>(st.depth_mode), static_cast<int>(st.depth_channels));
                         }
                     }
@@ -4100,6 +4504,7 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
 
                 if (!scheduled_gpu) {
                     PlannedCopy pc{};
+                    VkFormat resolved_src_fmt = depth_src_fmt;
                     if (cpu_depth_job_idx >= 0) {
                         const auto& base_job = plan[static_cast<size_t>(cpu_depth_job_idx)].job;
                         pc.job.output = pass.outputs[i];
@@ -4107,12 +4512,69 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
                         pc.job.bytes = base_job.bytes;
                         pc.job.src_w = base_job.src_w;
                         pc.job.src_h = base_job.src_h;
+                        resolved_src_fmt = base_job.src_fmt;
+                    } else if (depth_src_samples != VK_SAMPLE_COUNT_1_BIT) {
+                        // Vulkan forbids vkCmdCopyImageToBuffer on MSAA images: resolve MSAA depth
+                        // via GPU min-sample shader into 1x R32_SFLOAT, then copy to staging buffer.
+                        VkPipeline rpipe = VK_NULL_HANDLE;
+                        VkPipelineLayout rlayout = VK_NULL_HANDLE;
+                        VkDescriptorSet rdset = VK_NULL_HANDLE;
+                        if (can_gpu_depth_draw && (depth_src_usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
+                            std::lock_guard<std::mutex> vlk(vk_hook::g_vk_mutex);
+                            rpipe = vk_hook::get_or_create_depth_pipeline_locked(
+                                *ds, VK_FORMAT_R32_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+                                vk_hook::DepthShaderKind::ResolveMinMs);
+                            rlayout = ds->depth_gpu.pipe_layout;
+                            rdset = vk_hook::get_or_create_depth_binding_locked(*ds, depth_src_img, depth_src_fmt);
+                        }
+                        if (rpipe != VK_NULL_HANDLE && rlayout != VK_NULL_HANDLE && rdset != VK_NULL_HANDLE) {
+                            const size_t bytes = static_cast<size_t>(depth_src_w) * static_cast<size_t>(depth_src_h) * 4;
+                            pc.src_img = depth_src_img;
+                            pc.src_layout = depth_src_lay;
+                            pc.aspect = vk_hook::depth_barrier_aspect(depth_src_fmt, depth_src_lay, depth_src_asp);
+                            pc.is_gpu_depth_resolve = true;
+                            pc.depth_pipe = rpipe;
+                            pc.depth_pipe_layout = rlayout;
+                            pc.depth_desc_set = rdset;
+                            pc.depth_pc.width = static_cast<float>(depth_src_w);
+                            pc.depth_pc.height = static_cast<float>(depth_src_h);
+                            pc.depth_pc.sample_count = static_cast<int32_t>(depth_src_samples);
+                            pc.job.output = pass.outputs[i];
+                            pc.job.offset = align_up_256(total_bytes);
+                            pc.job.bytes = bytes;
+                            pc.job.src_w = depth_src_w;
+                            pc.job.src_h = depth_src_h;
+                            resolved_src_fmt = VK_FORMAT_R32_SFLOAT;
+                            total_bytes = pc.job.offset + bytes;
+                            cpu_depth_job_idx = static_cast<int>(plan.size());
+                            need_depth_resolve = true;
+                            resolve_w = depth_src_w;
+                            resolve_h = depth_src_h;
+                        } else if (td_1x.image != VK_NULL_HANDLE && td_1x.width > 0 && td_1x.height > 0) {
+                            const size_t dbpp = (td_1x.format == VK_FORMAT_D16_UNORM) ? 2 : 4;
+                            const size_t bytes = static_cast<size_t>(td_1x.width) * static_cast<size_t>(td_1x.height) * dbpp;
+                            pc.src_img = td_1x.image;
+                            pc.src_layout = td_1x.layout;
+                            pc.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+                            pc.barrier_aspect = vk_hook::depth_barrier_aspect(td_1x.format, td_1x.layout, td_1x.aspect);
+                            pc.job.output = pass.outputs[i];
+                            pc.job.offset = align_up_256(total_bytes);
+                            pc.job.bytes = bytes;
+                            pc.job.src_w = td_1x.width;
+                            pc.job.src_h = td_1x.height;
+                            resolved_src_fmt = td_1x.format;
+                            total_bytes = pc.job.offset + bytes;
+                            cpu_depth_job_idx = static_cast<int>(plan.size());
+                        } else {
+                            continue;
+                        }
                     } else {
                         const size_t dbpp = (depth_src_fmt == VK_FORMAT_D16_UNORM) ? 2 : 4;
                         const size_t bytes = static_cast<size_t>(depth_src_w) * static_cast<size_t>(depth_src_h) * dbpp;
                         pc.src_img = depth_src_img;
                         pc.src_layout = depth_src_lay;
                         pc.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+                        pc.barrier_aspect = vk_hook::depth_barrier_aspect(depth_src_fmt, depth_src_lay, depth_src_asp);
                         pc.job.output = pass.outputs[i];
                         pc.job.offset = align_up_256(total_bytes);
                         pc.job.bytes = bytes;
@@ -4123,7 +4585,7 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
                     }
                     pc.job.out_w = out_width;
                     pc.job.out_h = out_height;
-                    pc.job.src_fmt = depth_src_fmt;
+                    pc.job.src_fmt = resolved_src_fmt;
                     pc.job.is_cpu_depth = true;
                     pc.job.cam = cam;
                     pc.job.cam_time = cam_time;
@@ -4205,7 +4667,9 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
 
     ensure_vk_helpers(device, phys_dev, queue_family, 0);
     if (need_depth_out && !ensure_depth_out_target(device, phys_dev, out_width, out_height)) {
-        // Fallback: shouldn't happen unless GPU refused BGRA8 render target; skip GPU depth this frame.
+        return;
+    }
+    if (need_depth_resolve && !ensure_depth_resolve_target(device, phys_dev, resolve_w, resolve_h)) {
         return;
     }
 
@@ -4227,28 +4691,28 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
     ds->begin_cmd_buf(slot.cmd_buf, &bi);
 
     bool prev_depth_out_copied = false;
+    bool prev_depth_resolve_copied = false;
     for (const auto& pc : plan) {
         if (pc.src_img == VK_NULL_HANDLE) continue;
 
-        if (pc.job.is_gpu_depth) {
-            const bool need_d_transition = (pc.src_layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        if (pc.job.is_gpu_depth || pc.is_gpu_depth_resolve) {
+            const bool is_resolve = pc.is_gpu_depth_resolve;
+            VkImage dst_img = is_resolve ? vk_depth_resolve_img_ : vk_depth_out_img_;
+            VkImageView dst_view = is_resolve ? vk_depth_resolve_view_ : vk_depth_out_view_;
+            const uint32_t dst_w = is_resolve ? pc.job.src_w : out_width;
+            const uint32_t dst_h = is_resolve ? pc.job.src_h : out_height;
+            bool& prev_copied = is_resolve ? prev_depth_resolve_copied : prev_depth_out_copied;
+
+            const bool need_d_transition = (pc.src_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             VkImageMemoryBarrier pre[2]{};
             pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             pre[0].oldLayout = pc.src_layout;
-            pre[0].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            pre[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             pre[0].image = pc.src_img;
             pre[0].subresourceRange = {pc.aspect, 0, 1, 0, 1};
-            VkPipelineStageFlags d_src_stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                                               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                                               VK_PIPELINE_STAGE_TRANSFER_BIT;
-            if (pc.src_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-                d_src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-                pre[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-            } else {
-                pre[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            }
+            pre[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
             pre[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 
             pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -4256,34 +4720,34 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
             pre[1].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            pre[1].image = vk_depth_out_img_;
+            pre[1].image = dst_img;
             pre[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            pre[1].srcAccessMask = prev_depth_out_copied ? VK_ACCESS_TRANSFER_READ_BIT : 0;
+            pre[1].srcAccessMask = prev_copied ? VK_ACCESS_TRANSFER_READ_BIT : 0;
             pre[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
             ds->cmd_pipeline_barrier(
                 slot.cmd_buf,
-                d_src_stage,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                 0, 0, nullptr, 0, nullptr, 2, pre);
 
             VkRenderingAttachmentInfo color_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-            color_att.imageView = vk_depth_out_view_;
+            color_att.imageView = dst_view;
             color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             color_att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 
             VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-            ri.renderArea = {{0, 0}, {out_width, out_height}};
+            ri.renderArea = {{0, 0}, {dst_w, dst_h}};
             ri.layerCount = 1;
             ri.colorAttachmentCount = 1;
             ri.pColorAttachments = &color_att;
 
             ds->cmd_begin_rendering(slot.cmd_buf, &ri);
             ds->cmd_bind_pipeline(slot.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pc.depth_pipe);
-            VkViewport vp{0.0f, 0.0f, static_cast<float>(out_width), static_cast<float>(out_height), 0.0f, 1.0f};
+            VkViewport vp{0.0f, 0.0f, static_cast<float>(dst_w), static_cast<float>(dst_h), 0.0f, 1.0f};
             ds->cmd_set_viewport(slot.cmd_buf, 0, 1, &vp);
-            VkRect2D sc{{0, 0}, {out_width, out_height}};
+            VkRect2D sc{{0, 0}, {dst_w, dst_h}};
             ds->cmd_set_scissor(slot.cmd_buf, 0, 1, &sc);
             ds->cmd_bind_desc_sets(slot.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pc.depth_pipe_layout,
                                    0, 1, &pc.depth_desc_set, 0, nullptr);
@@ -4297,7 +4761,7 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
             to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             to_src.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             to_src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            to_src.image = vk_depth_out_img_;
+            to_src.image = dst_img;
             to_src.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             to_src.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -4309,14 +4773,14 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
             VkBufferImageCopy reg{};
             reg.bufferOffset = pc.job.offset;
             reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            reg.imageExtent = {out_width, out_height, 1};
-            ds->cmd_copy_image_to_buffer(slot.cmd_buf, vk_depth_out_img_,
+            reg.imageExtent = {dst_w, dst_h, 1};
+            ds->cmd_copy_image_to_buffer(slot.cmd_buf, dst_img,
                                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.buf, 1, &reg);
-            prev_depth_out_copied = true;
+            prev_copied = true;
 
             if (need_d_transition) {
                 VkImageMemoryBarrier back{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-                back.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                back.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 back.newLayout = pc.src_layout;
                 back.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 back.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -4328,23 +4792,18 @@ void StreamsManager::record_frame_async_locked(VkDevice device, VkPhysicalDevice
                                          : (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                                             VK_ACCESS_SHADER_READ_BIT);
-                VkPipelineStageFlags d_dst_stage =
-                    (pc.src_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
-                        ? VK_PIPELINE_STAGE_TRANSFER_BIT
-                        : (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
                 ds->cmd_pipeline_barrier(slot.cmd_buf,
-                                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, d_dst_stage,
+                                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                          0, 0, nullptr, 0, nullptr, 1, &back);
             }
             continue;
         }
 
         // Standard direct color or CPU-depth copy into staging buffer slice.
-        VkImageAspectFlags barrier_aspect = pc.aspect;
-        if (pc.aspect == VK_IMAGE_ASPECT_DEPTH_BIT && vk_hook::is_depth_stencil_format(pc.job.src_fmt)) {
-            barrier_aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        VkImageAspectFlags barrier_aspect = pc.barrier_aspect != 0 ? pc.barrier_aspect : pc.aspect;
+        if (pc.barrier_aspect == 0 && pc.aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+            barrier_aspect = vk_hook::depth_barrier_aspect(pc.job.src_fmt, pc.src_layout);
         }
         const bool need_transition = (pc.src_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};

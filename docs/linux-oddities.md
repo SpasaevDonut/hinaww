@@ -66,7 +66,8 @@ On Linux CS2, `ClientModeShared::OverrideView` runs `ScaleFOVByWidthRatio(fov_43
 CS2 on Linux uses Vulkan dynamic rendering (`vkCmdBeginRendering`) with multi-threaded command stream workers (`VKRenderThread`) and splits the depth buffer range into `[0, maxDepth]` for world geometry and `(maxDepth, 1]` for the 3D skybox.
 
 ### Mitigation
-- Multi-pass streams (`mirv_streams`) tag each pass's `SoftwareCommandList` on `SWCL::Commit` and snapshot clean `BeforeUi`, `AfterUi`, and resolved 1x scene depth buffers per pass.
+- Multi-pass streams (`mirv_streams`) tag each pass's `SoftwareCommandList` on `SWCL::Commit` and snapshot clean `BeforeUi`, `AfterUi`, and per-pass 3D depth buffers.
+- When MSAA (2x/4x/8x) is enabled, CS2's internal 1x resolved depth buffer uses a far-depth (`max`) resolve that erodes thin railings and alpha-to-coverage chain-link fences; HinaWW tracks the unresolved MSAA depth image and its live Vulkan layout (`vkCmdPipelineBarrier` / `vkCmdPipelineBarrier2`) and resolves all subsamples on the GPU with `min` (nearest depth), matching HLAE's `Texture2DMS` shader (`afx_depth_ps_5_0.acs`) for both live preview and 8-bit/EXR recording.
 - Both live depth preview (`mirv_streams preview <depthStream>`) and live campath overlay (`mirv_campath draw enabled 1`) render directly on the GPU right after `post_process` and **before Panorama UI**, giving native framerate with zero CPU readback stalls and keeping the console/HUD crisp on top.
 
 ---
