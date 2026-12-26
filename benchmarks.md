@@ -1,6 +1,6 @@
 # Recording Speed Comparison: HinaWW (native Linux) vs HLAE (Proton 11)
 
-## System Specs (`fastfetch`)
+## System Specs
 
 | Component | Value |
 |---|---|
