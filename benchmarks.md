@@ -23,11 +23,11 @@
 - **Streams (2 passes):**
   - `n`: `normal`, `capture beforeUi`
   - `d`: `depth`, `pyramidalLinear`, `dithered` (`fmt=129` `D24_UNORM_S8_UINT`)
-- **Codec / Preset (from `edt.cfg`):**
+- **Codec / Preset (from [benchmarks/edt.cfg](benchmarks/edt.cfg)):**
   ```text
   -c:v libx264 -pix_fmt yuv420p -tune fastdecode -crf 15 -threads 6 {QUOTE}{AFX_OUTPUT_FILE}{QUOTE}
   ```
-- **Measurement Tool:** `hinawwbench.py` + `ffprobe -count_frames`
+- **Measurement Tool:** [benchmarks/hinawwbench.py](benchmarks/hinawwbench.py) + `ffprobe -count_frames`
 - **Launch Commands:**
   - **Native:** Steam Linux Runtime 3 + `./devel/hinaww/build/hinaww`
   - **Proton:** Proton 11 + `protontricks-launch --appid 730 Games/HLAE/HLAE.exe`
