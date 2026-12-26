@@ -19,8 +19,8 @@
 ## Test Conditions
 
 - **Resolution:** `1600×900`
-- **Recording FPS (`host_framerate`):** `300 fps`
-- **Streams (1 pass):**
+- **Recording FPS (`mirv_streams record fps`):** `300 fps`
+- **Streams (2 passes):**
   - `n`: `normal`, `capture beforeUi`
   - `d`: `depth`, `pyramidalLinear`, `dithered` (`fmt=129` `D24_UNORM_S8_UINT`)
 - **Codec / Preset (from [edt.cfg](file:///home/bath/.config/hinaww/cs2/cfg/edt.cfg)):**
