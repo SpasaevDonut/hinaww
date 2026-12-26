@@ -31,6 +31,8 @@
 - **Launch Commands:**
   - **Native:** Steam Linux Runtime 3 + `./devel/hinaww/build/hinaww`
   - **Proton:** Proton 11 + `protontricks-launch --appid 730 Games/HLAE/HLAE.exe`
+- **ffmpeg binary for proton:** [ffmpeg-n9.1-latest-win64-gpl-9.1](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-9.1.zip)
+- **ffmpeg binary for native:** [ffmpeg 2:9.1-4](https://packages.artixlinux.org/packages/world/x86_64/ffmpeg/)
 
 ---
 
