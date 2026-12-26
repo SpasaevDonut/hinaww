@@ -41,18 +41,19 @@
 | Variant | Take | Frames (`ffprobe`) | Wall-clock (`hinawwbench.py`) | From `mkdir` | Startup | Avg FPS | ms/frame | `n` (`video.mp4`) | `d` (`video.mp4`) | `audio.wav` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **HinaWW (native Linux)** | `take0007` | `654` (`2.180 s`) | **`13.989 s`** | **`14.213 s`** | **`224 ms`** | **`46.8 fps`** | **`21.4 ms`** | `27,222 KiB` | `7,183 KiB` | — |
-| **HLAE (Proton 11)** | `take0002` | `647` (`2.157 s`) | `31.080 s` | `31.868 s` | `787 ms` | `20.8 fps` | `48.0 ms` | `27,179 KiB` | `7,115 KiB` | `370 KiB` |
+| **HLAE (Proton 11, no audio)** | `take0008` | `647` (`2.157 s`) | `31.062 s` | `31.769 s` | `707 ms` | `20.8 fps` | `48.0 ms` | `26,783 KiB` | `7,106 KiB` | — |
+| HLAE (Proton 11, with audio) | `take0002` | `647` (`2.157 s`) | `31.080 s` | `31.868 s` | `787 ms` | `20.8 fps` | `48.0 ms` | `27,179 KiB` | `7,115 KiB` | `370 KiB` |
 
-### Speedup Summary (HinaWW vs Proton 11)
+### Speedup Summary (HinaWW `take0007` vs Proton 11 `take0008`)
 
-- **Wall-clock:** **`2.22×` faster** (`13.989 s` vs `31.080 s`; from `mkdir`: **`2.24×`**)
-- **Effective FPS:** **`2.25×` faster** (`46.8 fps` vs `20.8 fps`)
-- **FFmpeg startup:** **`3.51×` faster** (`224 ms` vs `787 ms`)
+- **Wall-clock:** **`2.22×` faster** (`13.989 s` vs `31.062 s`; from `mkdir`: **`2.24×`**)
+- **Effective FPS:** **`2.24×` faster** (`46.8 fps` vs `20.8 fps`)
+- **FFmpeg startup:** **`3.16×` faster** (`224 ms` vs `707 ms`)
 
 > **Notes on fairness:**
-> - `n/video.mp4` file sizes match within **0.16%** (`27,875,835 B` vs `27,831,251 B`) with a 7-frame difference (`654` vs `647`).
-> - `d/video.mp4` file sizes match within **0.13% per frame** (`11,246.9 B/f` vs `11,261.4 B/f`; `7,183 KiB` for 654 frames vs `7,115 KiB` for 647 frames), using GPU `min`-sample resolve of the 8× MSAA depth buffer matching HLAE's `Texture2DMS` shader (`afx_depth_ps_5_0.acs`).
-> - The Proton take produced `audio.wav` (`370 KiB`), whereas the native take did not.
+> - Both `take0007` and `take0008` were recorded without audio (`startMovieWav 0`), with identical video streams (`n` + `d`) and codec preset; disabling audio on Proton changed wall-clock time by `< 0.1%` (`31.062 s` vs `31.080 s`).
+> - `n/video.mp4` matches within **0.55% per frame** (`42,623.6 B/f` vs `42,389.4 B/f`; `654` vs `647` frames).
+> - `d/video.mp4` matches within **0.003% per frame** (`11,246.9 B/f` vs `11,246.6 B/f`; `7,183 KiB` for 654 frames vs `7,106 KiB` for 647 frames), using GPU `min`-sample resolve of the 8× MSAA depth buffer matching HLAE's `Texture2DMS` shader (`afx_depth_ps_5_0.acs`).
 
 ---
 
